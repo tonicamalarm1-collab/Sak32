@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SAK32 User Guide</title>
+<style>
+:root{
+  --bg:#0d1117;--card:#161b22;--border:#30363d;
+  --green:#39d353;--blue:#58a6ff;--grey:#8b949e;
+  --text:#c9d1d9;--yellow:#e3b341;--red:#f85149;
+  --purple:#bc8cff;--orange:#f0883e;--teal:#39c5c5
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:'Segoe UI',sans-serif;font-size:9.5pt;line-height:1.5}
+a{color:var(--blue);text-decoration:none}
+a:hover{text-decoration:underline}
+
+/* Navigation */
+#nav{position:fixed;top:0;left:0;width:220px;height:100vh;background:var(--card);border-right:1px solid var(--border);overflow-y:auto;padding:12px 0;z-index:100}
+#nav h2{color:var(--green);font-size:10pt;padding:8px 16px;border-bottom:1px solid var(--border);margin-bottom:8px}
+#nav ul{list-style:none}
+#nav ul li a{display:block;padding:4px 16px;color:var(--grey);font-size:8.5pt}
+#nav ul li a:hover{color:var(--text);background:#21262d}
+#nav ul li.section{color:var(--yellow);font-size:7.5pt;padding:8px 16px 2px;text-transform:uppercase;letter-spacing:1px}
+
+/* Main content */
+#main{margin-left:220px;padding:24px 32px;max-width:960px}
+h1{color:var(--green);font-size:18pt;margin-bottom:4px}
+h2{color:var(--blue);font-size:12pt;margin:28px 0 8px;padding-bottom:4px;border-bottom:1px solid var(--border)}
+h3{color:var(--yellow);font-size:10pt;margin:16px 0 6px}
+h4{color:var(--orange);font-size:9.5pt;margin:12px 0 4px}
+p{margin-bottom:8px}
+ul,ol{padding-left:20px;margin-bottom:8px}
+li{margin-bottom:3px}
+
+pre,code{font-family:'Courier New',monospace;font-size:8.5pt;background:var(--card);color:var(--green);border-radius:4px;border:1px solid var(--border)}
+code{padding:1px 5px}
+pre{display:block;padding:10px 14px;margin:6px 0 12px;overflow-x:auto;line-height:1.6}
+pre .c{color:var(--grey)}
+pre .kw{color:var(--purple)}
+pre .str{color:var(--orange)}
+pre .num{color:var(--teal)}
+
+.note{background:var(--card);border-left:3px solid var(--blue);padding:8px 12px;margin:8px 0;font-size:8.5pt;color:var(--grey)}
+.warn{background:var(--card);border-left:3px solid var(--red);padding:8px 12px;margin:8px 0;font-size:8.5pt;color:var(--red)}
+.tip{background:var(--card);border-left:3px solid var(--purple);padding:8px 12px;margin:8px 0;font-size:8.5pt;color:var(--purple)}
+.good{background:var(--card);border-left:3px solid var(--green);padding:8px 12px;margin:8px 0;font-size:8.5pt;color:var(--green)}
+
+table{border-collapse:collapse;width:100%;margin:6px 0 14px;font-size:8.5pt}
+th{background:var(--card);color:var(--blue);text-align:left;padding:5px 10px;border:1px solid var(--border)}
+td{padding:4px 10px;border:1px solid var(--border)}
+tr:nth-child(even) td{background:#111820}
+td:first-child{font-family:'Courier New';color:var(--green)}
+td:nth-child(2){font-family:'Courier New';color:var(--grey);font-size:8pt}
+
+.badge{display:inline-block;background:var(--card);border:1px solid var(--border);border-radius:3px;padding:1px 6px;font-family:monospace;font-size:8pt}
+.tag-new{color:var(--green);border-color:var(--green)}
+.tag-warn{color:var(--red);border-color:var(--red)}
+
+/* Cover */
+.cover{text-align:center;padding:40px 0 32px;border-bottom:1px solid var(--border);margin-bottom:32px}
+.cover h1{font-size:42pt;letter-spacing:6px;margin-bottom:8px}
+.cover .sub{color:var(--orange);font-size:13pt;font-style:italic;margin-bottom:16px}
+.cover .tags{color:var(--grey);font-size:9pt;margin-bottom:24px}
+.cover .meta{font-family:monospace;font-size:8.5pt;color:var(--blue);line-height:1.8}
+</style>
+</head>
+<body>
+
+<div id="nav">
+  <h2>SAK32 Guide</h2>
+  <ul>
+    <li class="section">Getting Started</li>
+    <li><a href="#intro">What is SAK32?</a></li>
+    <li><a href="#build">Build & Flash</a></li>
+    <li><a href="#connect">Connecting</a></li>
+    <li><a href="#first">First Steps</a></li>
+    <li class="section">The Language</li>
+    <li><a href="#forth">Forth Basics</a></li>
+    <li><a href="#stack">Stack & Output</a></li>
+    <li><a href="#words">Defining Words</a></li>
+    <li><a href="#control">Control Flow</a></li>
+    <li><a href="#vars">Variables</a></li>
+    <li class="section">Hardware</li>
+    <li><a href="#gpio">GPIO</a></li>
+    <li><a href="#adc">ADC</a></li>
+    <li><a href="#pwm">PWM & Servo</a></li>
+    <li><a href="#i2c">I2C</a></li>
+    <li><a href="#uart">UART</a></li>
+    <li><a href="#irq">Interrupts</a></li>
+    <li class="section">Network</li>
+    <li><a href="#wifi">WiFi</a></li>
+    <li><a href="#http">HTTP</a></li>
+    <li><a href="#ntp">NTP & Time</a></li>
+    <li><a href="#udp">UDP Messaging</a></li>
+    <li><a href="#scan">Network Scan</a></li>
+    <li class="section">Data & Control</li>
+    <li><a href="#store">Data Store</a></li>
+    <li><a href="#fileexec">file-exec</a></li>
+    <li><a href="#log">Log & PID</a></li>
+    <li><a href="#timer">Timer & Map</a></li>
+    <li class="section">System</li>
+    <li><a href="#save">Save & Load</a></li>
+    <li><a href="#autorun">Autorun</a></li>
+    <li><a href="#reliability">Reliability</a></li>
+    <li><a href="#proxy">UNO-Q Proxy</a></li>
+    <li><a href="#ref">Word Reference</a></li>
+  </ul>
+</div>
+
+<div id="main">
+
+<!-- COVER -->
+<div class="cover">
+  <h1>SAK32</h1>
+  <p class="sub">Swiss Army Knife for ESP32</p>
+  <p class="tags">Forth REPL &nbsp;·&nbsp; WiFi &nbsp;·&nbsp; GPIO &nbsp;·&nbsp; HTTP &nbsp;·&nbsp; UDP &nbsp;·&nbsp; Sensor Network &nbsp;·&nbsp; NTP &nbsp;·&nbsp; PID</p>
+  <div class="meta">
+    Version: v4.x &nbsp;·&nbsp; Core: esp32:esp32 3.3.7 &nbsp;·&nbsp; Board: esp32doit-devkit-v1<br>
+    Serial: 115200 baud &nbsp;·&nbsp; Telnet: port 23 &nbsp;·&nbsp; UDP: port 4210<br>
+    Authors: Toni &amp; Claude (Anthropic AI)
+  </div>
+</div>
+
+<!-- INTRO -->
+<h2 id="intro">What is SAK32?</h2>
+<p>SAK32 is an interactive <strong>Forth REPL</strong> for the ESP32. Type commands at the prompt to control hardware, fetch web data, share sensor readings across multiple devices and automate tasks — all without recompiling.</p>
+<p>Connect via Serial (115200 baud) or Telnet (port 23) and you get an immediate interactive prompt. Define words, save them to flash, and they survive reboots. Load complex word sets from remote files with <code>file-exec</code>.</p>
+<div class="good">SAK32 is designed to be generic — no hardcoded IPs or device-specific code in the sketch. All site-specific configuration lives in your <code>.fth</code> files.</div>
+
+<!-- BUILD -->
+<h2 id="build">Build &amp; Flash</h2>
+<h3>Critical — keep for any recompile</h3>
+<pre>Board:   esp32:esp32:esp32doit-devkit-v1
+Core:    esp32:esp32 3.3.7  (NOT 3.3.8)
+
+Compile:
+  arduino-cli compile --fqbn esp32:esp32:esp32doit-devkit-v1 --clean .
+
+Upload:
+  arduino-cli upload --fqbn esp32:esp32:esp32doit-devkit-v1 --port /dev/ttyUSB0 .
+
+Export binaries (for manual flash):
+  arduino-cli compile --fqbn esp32:esp32:esp32doit-devkit-v1 --clean --export-binaries .</pre>
+
+<h3>Manual flash (if upload fails)</h3>
+<pre>esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 460800 \
+  write_flash -z --flash_mode dio --flash_freq 80m --flash_size 4MB \
+  0x1000  build/.../sketch.ino.bootloader.bin \
+  0x8000  build/.../sketch.ino.partitions.bin \
+  0x10000 build/.../sketch.ino.bin</pre>
+
+<h3>Full chip erase (when sketch won't boot)</h3>
+<pre>esptool.py --chip esp32 --port /dev/ttyUSB0 erase_flash</pre>
+
+<div class="warn">⚠ WiFi 1.2.7 + core 3.3.7 = boot crash. If installed: <code>arduino-cli lib uninstall WiFi</code></div>
+<div class="warn">⚠ Core 3.3.8 renames WiFiClient/WiFiServer — compile errors. Always use 3.3.7.</div>
+
+<!-- CONNECTING -->
+<h2 id="connect">Connecting</h2>
+<h3>Serial</h3>
+<pre>minicom -b 115200 -D /dev/ttyUSB0
+<span class="c"># or screen:</span>
+screen /dev/ttyUSB0 115200</pre>
+
+<h3>Telnet</h3>
+<pre>telnet 192.168.0.28 23</pre>
+
+<h3>Boot output</h3>
+<pre>SAK32 v4.0  (heap: 211316)
+Loading dict (3730 bytes)
+Loaded 46 words
+WiFi connecting: MyNetwork
+Autorun: boot-init
+SAK32 v4.0 ok
+WiFi OK  IP: 192.168.0.28
+></pre>
+<div class="note">ℹ Serial and Telnet work simultaneously. First prompt is <code>&gt;</code>, subsequent prompts are <code>--&gt;</code></div>
+
+<!-- FIRST STEPS -->
+<h2 id="first">First Steps</h2>
+<pre>scan               <span class="c">\ system overview</span>
+tcp-test           <span class="c">\ verify HTTP works</span>
+1 ntp-tz           <span class="c">\ set timezone (0=GMT 1=BST)</span>
+ntp-sync           <span class="c">\ get time from internet</span>
+wifi-ip            <span class="c">\ show IP address</span>
+heap .             <span class="c">\ free RAM</span></pre>
+
+<h3>Change WiFi</h3>
+<pre>wifi-ssid ." MyNetwork "
+wifi-pass ." MyPassword "
+wifi-reconnect</pre>
+<div class="warn">⚠ No space between <code>.</code> and <code>"</code> — always type <code>."</code> never <code>. "</code></div>
+
+<!-- FORTH BASICS -->
+<h2 id="forth">Forth Basics</h2>
+<p>Forth is stack-based. Numbers and values are <strong>pushed onto the stack</strong>. Words <strong>pop</strong> their arguments and <strong>push</strong> results. Operands always go <strong>before</strong> the word.</p>
+<pre>5 3 +  .       <span class="c">\ push 5, push 3, add, print → 8</span>
+10 2 / .       <span class="c">\ → 5</span>
+5 dup * .      <span class="c">\ 5² = 25</span>
+.s             <span class="c">\ show full stack without removing</span>
+clear          <span class="c">\ empty stack</span></pre>
+
+<h3>Stack notation</h3>
+<p>Stack effects are shown as <code>( before -- after )</code>. For example <code>+</code> is <code>( a b -- sum )</code>.</p>
+
+<!-- STACK & OUTPUT -->
+<h2 id="stack">Stack &amp; Output</h2>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>.</td><td>( n -- )</td><td>Print and remove top of stack</td></tr>
+<tr><td>.s</td><td></td><td>Show stack without changing it</td></tr>
+<tr><td>.f</td><td>( n places -- )</td><td>Print with decimal places: <code>3.14159 2 .f</code> → 3.14</td></tr>
+<tr><td>.h</td><td>( n -- )</td><td>Print as hex: <code>255 .h</code> → 0xFF</td></tr>
+<tr><td>.b</td><td>( n -- )</td><td>Print as binary: <code>10 .b</code> → 0b1010</td></tr>
+<tr><td>.o</td><td>( n -- )</td><td>Print as octal</td></tr>
+<tr><td>.n</td><td>( n -- )</td><td>Print with tab, no newline, no OK</td></tr>
+<tr><td>.nc</td><td>( n -- )</td><td>Print in 10-char column, no newline</td></tr>
+<tr><td>.nl</td><td>( n -- )</td><td>Print then newline — ends a table row</td></tr>
+<tr><td>."</td><td></td><td>Print string: <code>." Hello "</code></td></tr>
+<tr><td>cr</td><td></td><td>Newline</td></tr>
+<tr><td>space</td><td></td><td>Single space</td></tr>
+<tr><td>dup</td><td>( a -- a a )</td><td>Duplicate top</td></tr>
+<tr><td>drop</td><td>( a -- )</td><td>Discard top</td></tr>
+<tr><td>swap</td><td>( a b -- b a )</td><td>Swap top two</td></tr>
+<tr><td>over</td><td>( a b -- a b a )</td><td>Copy second to top</td></tr>
+<tr><td>rot</td><td>( a b c -- b c a )</td><td>Rotate three</td></tr>
+<tr><td>clear</td><td></td><td>Empty stack</td></tr>
+<tr><td>depth</td><td>( -- n )</td><td>Stack depth</td></tr>
+<tr><td>quiet</td><td></td><td>Suppress OK messages</td></tr>
+<tr><td>loud</td><td></td><td>Restore OK messages</td></tr>
+</table>
+
+<h3>Clean table output</h3>
+<pre>: show-row
+  quiet
+  get-light  .nc
+  get-heap   .nc
+  get-temp   .nl
+  loud ;</pre>
+
+<!-- DEFINING WORDS -->
+<h2 id="words">Defining Words</h2>
+<pre>: square  dup * ;
+: cube    dup square * ;
+
+5 square .     <span class="c">\ → 25</span>
+3 cube .       <span class="c">\ → 27</span></pre>
+
+<p>Redefining a word automatically removes the old version — no duplicates in the dictionary.</p>
+<pre>: greet ." Hello " cr ;
+save
+: greet ." Hello SAK32! " cr ;   <span class="c">\ replaces old greet</span>
+save</pre>
+
+<div class="note">ℹ Use <code>see wordname</code> to inspect a word's definition. Use <code>forget wordname</code> to remove it.</div>
+
+<!-- CONTROL FLOW -->
+<h2 id="control">Control Flow</h2>
+<h3>Conditionals</h3>
+<pre>: check-light
+  34 adc-safe 1500 <
+  if ." Dark " 2 pin-high
+  else ." Bright " 2 pin-low
+  then cr ;</pre>
+
+<h3>Begin..until loop</h3>
+<pre>: wait-for-dark
+  begin
+    34 adc-safe 1500 <
+  until
+  ." Dark! " cr ;</pre>
+
+<h3>Counted loops</h3>
+<pre>: blink-5
+  5 0 do
+    2 pin-high 200 ms
+    2 pin-low  200 ms
+  loop ;
+
+<span class="c">\ Loop with step (I = loop index)</span>
+10 0 do I . 2 +loop   <span class="c">\ → 0 2 4 6 8</span></pre>
+
+<h3>Loops with escape</h3>
+<pre>: monitor
+  begin
+    do-work
+    yield
+    5000 ms
+    yield
+    key?           <span class="c">\ press any key to stop</span>
+  until ;</pre>
+<div class="warn">⚠ Always add <code>yield</code> before AND after <code>ms</code> delays. Omitting it causes watchdog reset after a few minutes.</div>
+
+<!-- VARIABLES -->
+<h2 id="vars">Variables &amp; Constants</h2>
+<pre>variable counter
+0 counter !        <span class="c">\ store 0</span>
+counter @ .        <span class="c">\ read → 0</span>
+1 counter +!       <span class="c">\ increment</span>
+
+100 constant limit
+limit .            <span class="c">\ → 100</span>
+
+<span class="c">\ Arithmetic</span>
++ - * / mod negate abs sq sqrt
+min max floor ceil round
+sin cos tan asin acos atan
+pi rad deg
+pow exp ln log</pre>
+
+<!-- GPIO -->
+<h2 id="gpio">GPIO — Digital I/O</h2>
+<pre>2 pin-out          <span class="c">\ set as output</span>
+4 pin-in-pu        <span class="c">\ input with pull-up</span>
+2 pin-high         <span class="c">\ set HIGH</span>
+2 pin-low          <span class="c">\ set LOW</span>
+4 pin@ .           <span class="c">\ read: 1=HIGH 0=LOW</span></pre>
+
+<div class="note">ℹ SAK32 tracks configured pins and shows them in <code>scan</code> output.</div>
+
+<!-- ADC -->
+<h2 id="adc">ADC — Analogue Input</h2>
+<pre>34 adc@ .          <span class="c">\ raw 0-4095 (may return 0 or 4095!)</span>
+34 adc-v .         <span class="c">\ voltage 0.0-3.3V</span>
+34 adc-safe .      <span class="c">\ -1 if reading is 0 or 4095 (invalid)</span>
+34 8 adc-avg .     <span class="c">\ average 8 samples, filters rail values</span></pre>
+<div class="warn">⚠ Always use <code>adc-safe</code> or <code>adc-avg</code>. Raw <code>adc@</code> frequently returns invalid 0 or 4095.</div>
+<p><strong>Safe ADC pins with WiFi active:</strong> GPIO 32, 33, 34, 35, 36, 39 (ADC1). Avoid ADC2 pins.</p>
+
+<!-- PWM -->
+<h2 id="pwm">PWM &amp; Servo</h2>
+<pre><span class="c">\ pwm-setup ( pin ch freq -- )</span>
+13 0 1000 pwm-setup   <span class="c">\ pin 13, channel 0, 1kHz</span>
+512 0 pwm-duty        <span class="c">\ 50% duty cycle (0-1023)</span>
+1023 0 pwm-duty       <span class="c">\ full brightness</span>
+0 pwm-off             <span class="c">\ stop channel 0</span>
+
+<span class="c">\ Fade up:</span>
+: fade-up
+  1024 0 do I 0 pwm-duty 2 ms loop ;
+
+<span class="c">\ Servo ( degrees pin -- )</span>
+90 13 servo           <span class="c">\ centre</span>
+0  13 servo           <span class="c">\ full left</span>
+180 13 servo          <span class="c">\ full right</span></pre>
+
+<!-- I2C -->
+<h2 id="i2c">I2C (SDA=GPIO21 SCL=GPIO22)</h2>
+<pre>i2c-init           <span class="c">\ initialise bus</span>
+i2c-scan           <span class="c">\ find all devices, print addresses</span>
+
+<span class="c">\ i2c-write2 ( reg val addr -- f )</span>
+0x48 0x00 0x68 i2c-write2   <span class="c">\ write reg 0x00 = 0x48 to 0x68</span>
+
+<span class="c">\ i2c-read2 ( reg addr -- byte )</span>
+0x00 0x68 i2c-read2 .       <span class="c">\ read register 0 from 0x68</span></pre>
+
+<!-- UART -->
+<h2 id="uart">UART2 (RX=GPIO16 TX=GPIO17)</h2>
+<pre>9600 uart-init     <span class="c">\ initialise at 9600 baud</span>
+uart-print ." Hello "
+uart-avail .       <span class="c">\ bytes waiting</span>
+uart-read .        <span class="c">\ read one byte</span>
+uart-readline      <span class="c">\ read until newline, print</span></pre>
+
+<!-- INTERRUPTS -->
+<h2 id="irq">Interrupts</h2>
+<pre><span class="c">\ Modes: 1=RISING  2=FALLING  3=CHANGE</span>
+4 pin-in-pu
+4 2 int-attach     <span class="c">\ GPIO4, falling edge</span>
+
+variable presses
+0 presses !
+
+: check-btn
+  4 int?
+  if
+    1 presses +!
+    4 int-clear
+    ." Press #" presses @ . cr
+  then ;
+
+begin check-btn yield 50 ms yield key? until
+
+int-list           <span class="c">\ show all attached interrupts</span>
+4 int-detach       <span class="c">\ remove interrupt</span></pre>
+
+<!-- WIFI -->
+<h2 id="wifi">WiFi</h2>
+<pre>wifi-status        <span class="c">\ Connected / Disconnected</span>
+wifi-ip            <span class="c">\ IP address</span>
+wifi-rssi .        <span class="c">\ signal strength dBm</span>
+wifi-ssid ." Net " <span class="c">\ set SSID</span>
+wifi-pass ." Pass " <span class="c">\ set password</span>
+wifi-reconnect     <span class="c">\ reconnect</span>
+wifi-forget        <span class="c">\ clear credentials</span></pre>
+
+<!-- HTTP -->
+<h2 id="http">HTTP</h2>
+<pre>tcp-test           <span class="c">\ always run this first to verify HTTP works</span>
+
+<span class="c">\ GET — prints response:</span>
+http-get ." http://httpbin.org/get "
+
+<span class="c">\ GET — pushes integer onto stack:</span>
+http-get-int ." http://192.168.0.241/status?relay=1 " .
+
+<span class="c">\ POST — form data or JSON auto-detected:</span>
+http-post ." http://192.168.0.241/relay " ." relay=1&state=0 "
+
+<span class="c">\ Inside compiled words — works exactly the same:</span>
+: rly1 http-get-int ." http://192.168.0.241/status?relay=1 " ;
+: red-on http-post ." http://192.168.0.241/relay " ." relay=1&state=0 " ;</pre>
+
+<h3>Relay control (active LOW)</h3>
+<table>
+<tr><th>Body</th><th>Action</th></tr>
+<tr><td>relay=1&state=0</td><td>Red ON (GPIO4)</td></tr>
+<tr><td>relay=1&state=1</td><td>Red OFF</td></tr>
+<tr><td>relay=2&state=0</td><td>Blue ON (GPIO5)</td></tr>
+<tr><td>relay=2&state=1</td><td>Blue OFF</td></tr>
+</table>
+<div class="warn">⚠ Active LOW: state=0=ON, state=1=OFF</div>
+
+<!-- NTP -->
+<h2 id="ntp">NTP &amp; Time</h2>
+<pre>0 ntp-tz           <span class="c">\ 0=GMT  1=BST  (number BEFORE word)</span>
+ntp-sync           <span class="c">\ sync from internet + print time</span>
+ntp-print          <span class="c">\ print time without re-syncing</span>
+ntp-epoch .        <span class="c">\ seconds since 2024-01-01 (fits in float)</span>
+ntp-print-epoch    <span class="c">\ full Unix timestamp</span>
+ntp-unix . .       <span class="c">\ days-since-1970 and secs-today</span>
+ntp-get . . . . . . <span class="c">\ push: ss mm hh dd mo yy</span>
+uptime .           <span class="c">\ seconds since boot</span></pre>
+<div class="warn">⚠ Word is ntp-tz not ntp-nz. Number BEFORE: <code>1 ntp-tz</code></div>
+<div class="note">ℹ Full Unix timestamps (~1.7 billion) exceed 32-bit float precision. Use <code>ntp-epoch</code> (seconds since 2024) which fits precisely.</div>
+
+<!-- UDP -->
+<h2 id="udp">UDP Messaging</h2>
+<p>All SAK32 devices listen on UDP port 4210. Any Forth word can be sent and executed instantly.</p>
+<pre><span class="c">\ Set this device's name (auto-set from MAC on first boot):</span>
+sak32-name ." kitchen "
+save
+
+<span class="c">\ Send command to specific device:</span>
+udp-send ." 192.168.0.203 " ." red-on "
+udp-send ." 192.168.0.28 "  ." ntp-sync "
+
+<span class="c">\ Broadcast to ALL SAK32 devices simultaneously:</span>
+udp-bc ." ntp-sync "
+udp-bc ." send-all "
+
+udp-status         <span class="c">\ show if listening</span></pre>
+
+<div class="note">ℹ UDP commands are instant — no polling delay. Any saved word on the receiving device can be triggered.</div>
+
+<!-- SCAN -->
+<h2 id="scan">Network Scan</h2>
+<pre>scan               <span class="c">\ full system status</span>
+local-scan         <span class="c">\ find all devices on subnet (TCP)</span>
+sak32-scan         <span class="c">\ find all SAK32 devices (UDP WHO)</span>
+192 168 0 1 ping . <span class="c">\ test if host is reachable</span></pre>
+
+<h3>scan output</h3>
+<pre>=== SAK32 v4.0 ===
+Device: kitchen-AB12   Autorun: boot-init
+------------------------
+WiFi: 192.168.0.28  RSSI: -55 dBm
+MAC:  AA:BB:CC:DD:EE:FF
+------------------------
+Heap:   152700/254980 bytes (59% free)
+Uptime: 124 s  Reset: 1
+------------------------
+Words: 46  Vars: 3  Dict: 3765 bytes
+HTTP fails: 0  limit: 5
+UDP: active  port: 4210
+------------------------
+GPIO configured:
+  GPIO 2 OUT = 0
+  GPIO34 IN  = 1
+------------------------
+PWM channels:
+  ch0 -> GPIO13
+------------------------
+Interrupts:
+  GPIO4  flag=0
+========================</pre>
+
+<!-- DATA STORE -->
+<h2 id="store">SAK32 Data Store</h2>
+<p>A Python server (<code>sak32_store.py</code>) running on Android acts as shared memory between devices.</p>
+<pre><span class="c"># Start on Android:</span>
+python3 sak32_store.py
+<span class="c"># Dashboard: http://192.168.0.73:8090/dash</span></pre>
+
+<pre><span class="c">\ Send value to store:</span>
+34 8 adc-avg
+data-send ." http://192.168.0.73:8090/store?key=light "
+
+<span class="c">\ Read value from store:</span>
+data-recv ." http://192.168.0.73:8090/store?key=light " .
+
+<span class="c">\ In compiled words:</span>
+: send-light 34 8 adc-avg data-send ." http://host/store?key=light " ;
+: get-light data-recv ." http://host/store?key=light " ;</pre>
+
+<h3>Store endpoints</h3>
+<table>
+<tr><th>Request</th><th>Description</th></tr>
+<tr><td>POST /store?key=x&value=n</td><td>Store a value</td></tr>
+<tr><td>GET  /store?key=x</td><td>Get plain integer</td></tr>
+<tr><td>GET  /store</td><td>All values as JSON</td></tr>
+<tr><td>GET  /dash</td><td>HTML dashboard</td></tr>
+<tr><td>POST /cmd?to=sak1&cmd=red-on</td><td>Queue command for device</td></tr>
+<tr><td>GET  /cmd?for=sak1</td><td>Get pending command</td></tr>
+</table>
+
+<h3>Float precision</h3>
+<p>SAK32 uses 32-bit float — 7 significant digits. For temperatures, multiply by 10 or 100 before sending:</p>
+<pre><span class="c">\ Sender: 17.6°C → send as 176</span>
+get-temp          <span class="c">\ returns 176 (proxy multiplies by 10)</span>
+data-send ." http://host/store?key=temp "
+
+<span class="c">\ Receiver: 176 → display as 17.6</span>
+data-recv ." http://host/store?key=temp "
+10 / .            <span class="c">\ → 17</span></pre>
+
+<!-- FILE EXEC -->
+<h2 id="fileexec">file-exec</h2>
+<p>Fetch a <code>.fth</code> text file over HTTP and execute each line. Load complex word sets without recompiling.</p>
+<pre><span class="c"># Serve files from Android:</span>
+cd ~/forth/words
+python3 -m http.server 8080
+
+<span class="c">\ On SAK32:</span>
+file-exec ." http://192.168.0.73:8080/mywords.fth "</pre>
+
+<h3>mywords.fth rules</h3>
+<ul>
+  <li>Each word definition on <strong>ONE line</strong> — no line breaks within a definition</li>
+  <li>Comments start with <code>\</code></li>
+  <li>Unix line endings required (LF not CRLF)</li>
+  <li>Fix Windows endings: <code>sed -i 's/\r//' mywords.fth</code></li>
+</ul>
+<pre><span class="c">\ mywords.fth example</span>
+: red-on http-post ." http://192.168.0.241/relay " ." relay=1&state=0 " ;
+: get-temp http-get-int ." http://192.168.0.73:7100/temp " ;
+: boot-init 1 ntp-tz ntp-sync 5 http-fail-limit ." Ready " cr ;</pre>
+
+<!-- LOG & PID -->
+<h2 id="log">Log &amp; PID</h2>
+<pre><span class="c">\ Circular log (64 samples):</span>
+1879 log-add
+log-count .        <span class="c">\ → 1</span>
+log-avg .          <span class="c">\ average</span>
+log-min .          <span class="c">\ minimum</span>
+log-max .          <span class="c">\ maximum</span>
+log-print          <span class="c">\ print all values</span>
+log-clear          <span class="c">\ reset</span>
+
+<span class="c">\ PID controller:</span>
+1.0 0.1 0.05 pid-init     <span class="c">\ kp ki kd</span>
+100 80 pid-calc .          <span class="c">\ setpoint pv → output (-1023..1023)</span>
+pid-reset                  <span class="c">\ clear integrator</span></pre>
+
+<!-- TIMER & MAP -->
+<h2 id="timer">Timer &amp; Map</h2>
+<pre><span class="c">\ Non-blocking countdown timer:</span>
+5000 timer-set     <span class="c">\ start 5 second countdown</span>
+timer? .           <span class="c">\ 1 when expired, 0 while running</span>
+timer-cancel       <span class="c">\ stop</span>
+
+<span class="c">\ Use instead of ms in main loops:</span>
+: main-loop
+  5000 timer-set
+  begin
+    timer? if
+      do-work
+      5000 timer-set
+    then
+    yield
+    key?
+  until ;
+
+<span class="c">\ Scale between ranges:</span>
+<span class="c">\ map ( val inLo inHi outLo outHi -- result )</span>
+512 0 4095 0 100 map .    <span class="c">\ ADC → 0-100%</span>
+
+<span class="c">\ Dead band check:</span>
+<span class="c">\ dead ( val target band -- f )</span>
+23 20 2 dead .            <span class="c">\ 1 if within ±1 of 20</span></pre>
+
+<!-- SAVE & LOAD -->
+<h2 id="save">Save &amp; Load</h2>
+<pre>save               <span class="c">\ save all words to flash</span>
+load               <span class="c">\ reload from flash</span>
+words              <span class="c">\ list all defined words</span>
+wipe               <span class="c">\ clear all words from RAM and flash</span>
+see wordname       <span class="c">\ show word's definition</span>
+forget wordname    <span class="c">\ remove a word</span></pre>
+
+<div class="note">ℹ Dictionary is saved in chunked NVS (3500 bytes per chunk) — no 4KB limit. <code>scan</code> shows current dict size.</div>
+<div class="tip">◆ If SAK32 is sluggish after reflashing: <code>wipe</code> then <code>save</code> to clear old words.</div>
+
+<!-- AUTORUN -->
+<h2 id="autorun">Autorun</h2>
+<p>Set a word to execute automatically after WiFi connects on every boot.</p>
+<pre><span class="c">\ Define your boot sequence:</span>
+: boot-init
+  1 ntp-tz ntp-sync
+  5 http-fail-limit
+  file-exec ." http://192.168.0.73:8080/mywords.fth "
+  ." Ready " cr ;
+
+save
+
+<span class="c">\ Set as autorun:</span>
+autorun ." boot-init "
+
+<span class="c">\ Check what's set:</span>
+autorun-show        <span class="c">\ Autorun: boot-init</span>
+
+<span class="c">\ Remove:</span>
+autorun-clear</pre>
+
+<div class="note">ℹ Autorun is stored in a separate NVS namespace — survives <code>wipe</code>.</div>
+<div class="note">ℹ Device name (<code>sak32-name</code>) is auto-generated from MAC address on first WiFi connect if not manually set.</div>
+
+<!-- RELIABILITY -->
+<h2 id="reliability">Reliability</h2>
+<h3>yield — essential in loops</h3>
+<pre>: good-loop
+  begin
+    do-http-stuff
+    yield         <span class="c">\ feed watchdog + keep Telnet alive</span>
+    5000 ms
+    yield         <span class="c">\ again after delay</span>
+    key?
+  until ;</pre>
+
+<h3>HTTP fail auto-reboot</h3>
+<pre>http-fails .          <span class="c">\ current consecutive fail count</span>
+5 http-fail-limit     <span class="c">\ reboot after 5 failures (default)</span>
+0 http-fail-limit     <span class="c">\ disable</span></pre>
+
+<h3>key? — clean loop exit</h3>
+<pre>key?   <span class="c">\ ( -- f ) true if any key waiting on Serial or Telnet</span>
+
+<span class="c">\ Press any key to stop a running loop</span></pre>
+
+<h3>reset / reset-delay</h3>
+<pre>reset                 <span class="c">\ software reset immediately</span>
+5000 reset-delay      <span class="c">\ reset after 5 seconds</span></pre>
+
+<!-- UNO-Q PROXY -->
+<h2 id="proxy">UNO-Q Climate Proxy</h2>
+<p>Bridges a Socket.IO climate server to plain HTTP for SAK32.</p>
+<pre><span class="c"># Install and run:</span>
+pip install python-socketio[client]
+python3 uno_proxy.py   <span class="c"># port 7100</span></pre>
+
+<table>
+<tr><th>Endpoint</th><th>Returns</th><th>Example</th></tr>
+<tr><td>/temp</td><td>temp × 10</td><td>176 = 17.6°C</td></tr>
+<tr><td>/humidity</td><td>humidity × 10</td><td>546 = 54.6%</td></tr>
+<tr><td>/dew</td><td>dew point × 10</td><td></td></tr>
+<tr><td>/heat</td><td>heat index × 10</td><td></td></tr>
+<tr><td>/data</td><td>JSON all values</td><td></td></tr>
+</table>
+
+<pre>: get-temp   http-get-int ." http://192.168.0.73:7100/temp " ;
+: get-humid  http-get-int ." http://192.168.0.73:7100/humidity " ;
+
+: climate
+  quiet
+  ." Temp:  " get-temp 10 / . ." C " cr
+  ." Humid: " get-humid 10 / . ." % " cr
+  loud ;</pre>
+
+<!-- WORD REFERENCE -->
+<h2 id="ref">Complete Word Reference</h2>
+
+<h3>Arithmetic</h3>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>+ - * / mod</td><td>( a b -- c )</td><td>Arithmetic / remainder</td></tr>
+<tr><td>negate abs</td><td>( a -- n )</td><td>Negate / absolute value</td></tr>
+<tr><td>sq sqrt</td><td>( a -- n )</td><td>Square / square root</td></tr>
+<tr><td>pow</td><td>( a b -- n )</td><td>Power: <code>2 10 pow</code> → 1024</td></tr>
+<tr><td>exp ln log</td><td>( a -- n )</td><td>e^x / natural log / log10</td></tr>
+<tr><td>floor ceil round</td><td>( a -- n )</td><td>Rounding</td></tr>
+<tr><td>min max</td><td>( a b -- n )</td><td>Minimum / maximum</td></tr>
+<tr><td>sin cos tan</td><td>( r -- n )</td><td>Trig (radians)</td></tr>
+<tr><td>asin acos atan</td><td>( n -- r )</td><td>Inverse trig</td></tr>
+<tr><td>pi rad deg</td><td></td><td>Pi / angle conversion</td></tr>
+</table>
+
+<h3>Comparison &amp; Logic</h3>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>= <> < > <= >=</td><td>( a b -- f )</td><td>Compare (1=true 0=false)</td></tr>
+<tr><td>0= 0< 0></td><td>( a -- f )</td><td>Compare with zero</td></tr>
+<tr><td>and or not</td><td>( a b -- f )</td><td>Logical operators</td></tr>
+<tr><td>true false</td><td>( -- 1/0 )</td><td>Push 1 or 0</td></tr>
+</table>
+
+<h3>GPIO &amp; ADC</h3>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>pin-out pin-in pin-in-pu</td><td>( pin -- )</td><td>Set pin mode</td></tr>
+<tr><td>pin-high pin-low pin! pin@</td><td>( pin -- )</td><td>Output / read</td></tr>
+<tr><td>adc@</td><td>( pin -- 0..4095 )</td><td>Raw ADC — may hit rails</td></tr>
+<tr><td>adc-v</td><td>( pin -- v )</td><td>Voltage 0.0-3.3V</td></tr>
+<tr><td>adc-safe</td><td>( pin -- n )</td><td>-1 if reading is 0 or 4095</td></tr>
+<tr><td>adc-avg</td><td>( pin n -- n )</td><td>Average n samples, filter rails</td></tr>
+<tr><td>pwm-setup</td><td>( pin ch freq -- )</td><td>Setup PWM ch 0-7</td></tr>
+<tr><td>pwm-duty</td><td>( duty ch -- )</td><td>Set duty 0-1023</td></tr>
+<tr><td>pwm-off</td><td>( ch -- )</td><td>Stop PWM channel</td></tr>
+<tr><td>servo</td><td>( deg pin -- )</td><td>Move servo 0-180</td></tr>
+<tr><td>int-attach</td><td>( pin mode -- )</td><td>1=RISING 2=FALLING 3=CHANGE</td></tr>
+<tr><td>int-detach int? int-clear</td><td>( pin -- )</td><td>IRQ management</td></tr>
+<tr><td>int-list</td><td></td><td>Show all attached interrupts</td></tr>
+</table>
+
+<h3>I2C &amp; UART</h3>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>i2c-init i2c-scan</td><td></td><td>Init / scan SDA=21 SCL=22</td></tr>
+<tr><td>i2c-write i2c-read</td><td>( val addr -- )</td><td>Write/read byte</td></tr>
+<tr><td>i2c-write2 i2c-read2</td><td>( reg val addr -- )</td><td>Write/read register</td></tr>
+<tr><td>uart-init</td><td>( baud -- )</td><td>Init UART2 GPIO16/17</td></tr>
+<tr><td>uart-print</td><td></td><td>Send string: <code>uart-print ." Hello "</code></td></tr>
+<tr><td>uart-avail uart-read</td><td>( -- n )</td><td>Bytes waiting / read one byte</td></tr>
+<tr><td>uart-readline</td><td></td><td>Read until newline, print</td></tr>
+</table>
+
+<h3>WiFi, HTTP &amp; Data</h3>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>wifi-status wifi-ip wifi-rssi</td><td></td><td>Status / IP / signal dBm</td></tr>
+<tr><td>wifi-ssid wifi-pass wifi-reconnect</td><td></td><td>Change credentials</td></tr>
+<tr><td>tcp-test</td><td></td><td>HTTP test — OK or FAIL</td></tr>
+<tr><td>http-get</td><td></td><td>GET and print response</td></tr>
+<tr><td>http-get-int</td><td>( -- n )</td><td>GET and push integer</td></tr>
+<tr><td>http-post</td><td></td><td>POST: <code>." url " ." body "</code></td></tr>
+<tr><td>file-exec</td><td></td><td>Fetch and execute remote .fth</td></tr>
+<tr><td>data-send</td><td>( n -- )</td><td>POST value to store</td></tr>
+<tr><td>data-recv</td><td>( -- n )</td><td>GET value from store</td></tr>
+<tr><td>cmd-poll</td><td></td><td>Fetch and execute queued command</td></tr>
+<tr><td>ping</td><td>( a b c d -- f )</td><td>192 168 0 1 ping</td></tr>
+<tr><td>local-scan</td><td></td><td>Scan subnet for all hosts</td></tr>
+<tr><td>sak32-scan</td><td></td><td>Find all SAK32 devices (UDP)</td></tr>
+<tr><td>udp-send</td><td></td><td><code>." ip " ." word "</code></td></tr>
+<tr><td>udp-bc</td><td></td><td>Broadcast: <code>." word "</code></td></tr>
+<tr><td>sak32-name</td><td></td><td>Set device name: <code>." kitchen "</code></td></tr>
+</table>
+
+<h3>NTP &amp; Time</h3>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>ntp-tz</td><td>( offset -- )</td><td><code>1 ntp-tz</code> for BST</td></tr>
+<tr><td>ntp-sync ntp-print</td><td></td><td>Sync / print time</td></tr>
+<tr><td>ntp-epoch</td><td>( -- n )</td><td>Secs since 2024-01-01</td></tr>
+<tr><td>ntp-print-epoch</td><td></td><td>Print full Unix timestamp</td></tr>
+<tr><td>ntp-unix</td><td>( -- secs days )</td><td>Days since 1970 + secs today</td></tr>
+<tr><td>ntp-get</td><td>( -- ss mm hh dd mo yy )</td><td>Push all time fields</td></tr>
+<tr><td>millis micros ms us</td><td></td><td>Time / delay</td></tr>
+<tr><td>uptime</td><td>( -- n )</td><td>Seconds since boot</td></tr>
+<tr><td>timer-set timer? timer-cancel</td><td></td><td>Non-blocking countdown</td></tr>
+</table>
+
+<h3>Log, PID &amp; Control</h3>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>log-add log-clear log-count</td><td>( n -- )</td><td>64-sample circular log</td></tr>
+<tr><td>log-avg log-min log-max log-print</td><td></td><td>Statistics on log</td></tr>
+<tr><td>map</td><td>( val il ih ol oh -- n )</td><td>Scale between ranges</td></tr>
+<tr><td>dead</td><td>( val target band -- f )</td><td>Dead band check</td></tr>
+<tr><td>pid-init</td><td>( kp ki kd -- )</td><td>Set PID gains</td></tr>
+<tr><td>pid-calc</td><td>( sp pv -- out )</td><td>Output -1023..1023</td></tr>
+<tr><td>pid-reset</td><td></td><td>Clear integrator</td></tr>
+</table>
+
+<h3>System</h3>
+<table>
+<tr><th>Word</th><th>Stack</th><th>Description</th></tr>
+<tr><td>scan</td><td></td><td>Full system status</td></tr>
+<tr><td>heap</td><td>( -- n )</td><td>Free RAM bytes</td></tr>
+<tr><td>reboot reset</td><td></td><td>Software reset</td></tr>
+<tr><td>reset-delay</td><td>( ms -- )</td><td>Delay then reset</td></tr>
+<tr><td>quiet loud</td><td></td><td>Suppress / restore OK</td></tr>
+<tr><td>yield</td><td></td><td>Feed watchdog + WiFi stack</td></tr>
+<tr><td>key?</td><td>( -- f )</td><td>True if input waiting</td></tr>
+<tr><td>http-fails http-fail-limit</td><td></td><td>HTTP fail counter / threshold</td></tr>
+<tr><td>save load wipe</td><td></td><td>Flash dictionary</td></tr>
+<tr><td>words see forget</td><td></td><td>Dictionary management</td></tr>
+<tr><td>autorun autorun-clear autorun-show</td><td></td><td>Boot word</td></tr>
+<tr><td>decimal hex binary octal</td><td></td><td>Number base</td></tr>
+</table>
+
+<h2>Troubleshooting</h2>
+<table>
+<tr><th>Problem</th><th>Fix</th></tr>
+<tr><td>Boot crash IllegalInstruction</td><td><code>arduino-cli lib uninstall WiFi</code></td></tr>
+<tr><td>Compile error WiFiClient undefined</td><td>Wrong core — must be esp32:esp32 3.3.7</td></tr>
+<tr><td>ESP32 freezes / watchdog reset</td><td>Add <code>yield</code> before and after <code>ms</code> in loops</td></tr>
+<tr><td>adc@ returns 0 or 4095</td><td>Use <code>adc-safe</code> or <code>adc-avg</code></td></tr>
+<tr><td>Words missing after reboot</td><td>Type <code>save</code> after defining words</td></tr>
+<tr><td>SAK32 sluggish after reflash</td><td><code>wipe</code> then <code>save</code> to clear old words</td></tr>
+<tr><td>data-recv returns -1</td><td>Check store is running: <code>curl http://host:8090/store</code></td></tr>
+<tr><td>file-exec garbles</td><td><code>sed -i 's/\r//' mywords.fth</code> — fix Windows line endings</td></tr>
+<tr><td>ntp-tz not working</td><td>Number BEFORE word: <code>1 ntp-tz</code> not <code>ntp-tz 1</code></td></tr>
+<tr><td>Can't break out of loop</td><td>Add <code>key?</code> in loop. Without it, manual reset needed.</td></tr>
+<tr><td>." syntax error</td><td>No space between . and " — type <code>."</code> not <code>. "</code></td></tr>
+<tr><td>relay=0 turns it ON?</td><td>Active LOW: state=0=ON, state=1=OFF</td></tr>
+</table>
+
+<div style="margin-top:40px;padding-top:16px;border-top:1px solid var(--border);color:var(--grey);font-size:8pt;text-align:center">
+SAK32 &nbsp;·&nbsp; Authors: Toni &amp; Claude (Anthropic AI) &nbsp;·&nbsp; Core: esp32:esp32 3.3.7 &nbsp;·&nbsp; Telnet port 23 &nbsp;·&nbsp; UDP port 4210
+</div>
+
+</div>
+</body>
+</html>
