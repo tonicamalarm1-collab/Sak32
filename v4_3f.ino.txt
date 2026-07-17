@@ -1,0 +1,1761 @@
+/*
+ * SAK32 — Swiss Army Knife for ESP32
+ * v1_1 — Core + WiFi + Telnet + NVS save/load
+ * Authors: Toni & Claude (Anthropic AI)
+ *
+ * Board:   esp32:esp32:esp32doit-devkit-v1
+ * Core:    esp32:esp32 3.3.7
+ * Compile: arduino-cli compile --fqbn esp32:esp32:esp32doit-devkit-v1 --clean .
+ * Upload:  arduino-cli upload  --fqbn esp32:esp32:esp32doit-devkit-v1 --port /dev/ttyUSB0 .
+ */
+
+#include <WiFi.h>
+#include "esp_ping.h"
+#include "ping/ping_sock.h"
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <AsyncUDP.h>
+#include <WiFiUdp.h>
+#include <Preferences.h>
+#include <time.h>
+
+#define SAK32_VERSION  "SAK32 v4_3b"
+#define TELNET_PORT    23
+#define WIFI_TIMEOUT   15000UL
+#define MAX_WORDS      50
+#define MAX_VARS       30
+#define MAX_BODY       70
+#define TOKEN_LEN      18
+#define STACK_SIZE     32
+#define CF_SIZE        16
+#define EMIT_BUF       160
+
+const char* DEFAULT_SSID = "VM6743668";
+const char* DEFAULT_PASS = "nxsguxzRxga4gbfc";
+
+// ── Forth data ───────────────────────────────────────────────
+struct Word {
+    char  name[TOKEN_LEN];
+    char  type;
+    float value;
+    char  body[MAX_BODY][TOKEN_LEN];
+    int   bodyLen;
+};
+
+Word  dict[MAX_WORDS]; int dictCount=0;
+float vars[MAX_VARS];  int varCount=0;
+float stk[STACK_SIZE]; int sp=0;
+int   cfs[CF_SIZE];    int cfSp=0;
+
+bool  compiling=false, quietMode=false, firstPrompt=true;
+int           ntpTzOff   = 0;
+unsigned long ntpLastSync = 0;
+AsyncUDP      udp;
+bool          udpActive   = false;
+bool          udpCmdReady = false;
+char          udpCmdBuf[128];
+char          sakName[32] = "sak32-1";
+#define UDP_PORT 4210
+
+int   forthBase=10;
+
+bool  pendingEmit=false, pendingDef=false,  pendingSee=false;
+bool  pendingVar=false,  pendingConst=false, pendingForget=false;
+bool  pendingWifiSsid=false, pendingWifiPass=false;
+bool  pendingAutorun=false;
+// Pin mode tracking
+#define MAX_TRACKED_PINS 16
+struct PinState { int pin; uint8_t mode; };  // mode: 0=OUT 1=IN 2=IN_PU
+PinState trackedPins[MAX_TRACKED_PINS];
+int trackedPinCount=0;
+
+// Interrupts
+#define MAX_INT_PINS 8
+volatile bool intFlag[MAX_INT_PINS] = {false};
+int           intPins[MAX_INT_PINS];
+int           intCount = 0;
+
+// PWM
+#define PWM_CHANNELS 8
+int   pwmPins[PWM_CHANNELS];
+bool  pwmActive[PWM_CHANNELS];
+// UART2
+HardwareSerial uart2(2);
+bool  uart2Active = false;
+// I2C
+bool  i2cActive = false;
+
+bool  pendingUdpSend=false;
+bool  pendingUdpBc=false;
+bool  pendingSakName=false;
+bool  pendingUartPrint=false;
+String udpTarget="";
+bool  pendingHttpGet=false, pendingHttpGetInt=false;
+bool  pendingHttpPost=false, pendingHttpBody=false;
+bool  pendingFileExec=false;
+bool  pendingDataSend=false, pendingDataRecv=false;
+float dataSendVal=0;
+String httpUrl="";
+int   httpFailCount=0, httpFailLimit=5;
+// Ping
+volatile bool pingDone=false, pingAlive=false;
+// Timer
+unsigned long tmrStart=0, tmrMs=0;
+bool          tmrActive=false;
+// Log
+#define LOG_SIZE 64
+float         logBuf[LOG_SIZE];
+int           logHead=0, logFill=0;
+// PID
+float         pidKp=1,pidKi=0,pidKd=0,pidI=0,pidPrev=0;
+// cmd-poll
+bool          pendingCmdPoll=false;
+// Pin mode tracking
+#define MAX_TRACKED_PINS 16
+
+// Interrupts
+#define MAX_INT_PINS 8
+
+// PWM
+#define PWM_CHANNELS 8
+// UART2
+float constVal=0;
+char  emitBuf[EMIT_BUF];
+
+// ── WiFi / Telnet ────────────────────────────────────────────
+enum WState { WS_IDLE, WS_CONNECTING, WS_CONNECTED, WS_FAILED };
+WState        wState    = WS_IDLE;
+unsigned long wStart    = 0;
+bool          wActive   = false;
+char          wSSID[64];
+char          wPASS[64];
+
+WiFiServer*   tSrv = nullptr;
+WiFiClient*   tCli = nullptr;
+String        tBuf = "";
+String        sBuf = "";
+
+Preferences   prefs;
+
+// ── Output ───────────────────────────────────────────────────
+void sendRaw(const char* s){
+    Serial.print(s);
+    if(tCli && tCli->connected()) tCli->print(s);
+}
+void sendLn(const char* s){
+    Serial.print(s); Serial.print("\r\n");
+    if(tCli && tCli->connected()){ tCli->print(s); tCli->print("\r\n"); }
+}
+void prompt(){
+    if(firstPrompt){ sendRaw("\r\n> "); firstPrompt=false; }
+    else sendRaw("\r\n--> ");
+}
+void okP() {
+    if(!quietMode){ sendRaw("\r\nOK"); }
+}
+
+// ── Stack ────────────────────────────────────────────────────
+void  push(float v){ if(sp<STACK_SIZE) stk[sp++]=v; else sendLn("ERR: overflow"); }
+float pop()        { if(sp>0) return stk[--sp]; sendLn("STACK UNDERFLOW"); return 0; }
+void  cfPush(int v){ if(cfSp<CF_SIZE) cfs[cfSp++]=v; }
+int   cfPop()      { return cfSp>0?cfs[--cfSp]:-1; }
+
+// ── Token helpers ────────────────────────────────────────────
+void setTok(char* d,const char* s){ strncpy(d,s,TOKEN_LEN-1); d[TOKEN_LEN-1]='\0'; }
+int  findWord(const char* n){
+    for(int i=dictCount-1;i>=0;i--) if(!strcmp(dict[i].name,n)) return i;
+    return -1;
+}
+
+// ── Number formatting ────────────────────────────────────────
+String fmtF(float f){
+    if(f==(float)(long)f&&fabsf(f)<1e9f){char b[24];snprintf(b,24,"%ld",(long)f);return String(b);}
+    char b[32]; dtostrf(f,1,6,b); int l=strlen(b);
+    if(strchr(b,'.')){while(l>1&&b[l-1]=='0')b[--l]='\0';if(l>1&&b[l-1]=='.')b[--l]='\0';}
+    return String(b);
+}
+bool isNum(const char* t,float& v){
+    if(t[0]=='0'&&t[1]=='x'){v=(float)strtol(t+2,0,16);return true;}
+    if(t[0]=='0'&&t[1]=='b'){v=(float)strtol(t+2,0,2); return true;}
+    if(t[0]=='0'&&t[1]=='o'){v=(float)strtol(t+2,0,8); return true;}
+    char* e; float f=strtof(t,&e); if(e!=t&&!*e){v=f;return true;} return false;
+}
+void pNum(float f){
+    if(forthBase==10){sendRaw(fmtF(f).c_str());return;}
+    long v=(long)f; char b[40];
+    if(forthBase==16){snprintf(b,40,"0x%lX",v);sendRaw(b);}
+    else if(forthBase==2){
+        if(!v){sendRaw("0b0");return;}
+        char r[36];int i=0;long t=v;
+        while(t){r[i++]='0'+(t&1);t>>=1;}
+        sendRaw("0b"); for(int j=i-1;j>=0;j--){char c[2]={r[j],0};sendRaw(c);}
+    } else {snprintf(b,40,"0o%lo",v);sendRaw(b);}
+}
+
+// ── NVS save / load ──────────────────────────────────────────
+void saveDict(){
+    String blob="";
+    for(int i=0;i<dictCount;i++){
+        blob+=dict[i].name; blob+='|';
+        blob+=(char)dict[i].type; blob+='|';
+        blob+=fmtF(dict[i].value); blob+='|';
+        for(int j=0;j<dict[i].bodyLen;j++){
+            blob+=dict[i].body[j];
+            if(j<dict[i].bodyLen-1) blob+=',';
+        }
+        blob+=';';
+    }
+    prefs.begin("forth",false); prefs.clear();
+    int tot=blob.length(),n=0;
+    for(int pos=0;pos<tot;pos+=3500,n++){
+        char key[8]; snprintf(key,8,"d%d",n);
+        prefs.putString(key,blob.substring(pos,min(pos+3500,tot)));
+    }
+    prefs.putInt("chunks",n); prefs.end();
+    char m[64]; snprintf(m,64,"Saved %d words (%d bytes)",dictCount,tot);
+    sendLn(m);
+}
+
+void loadDict(){
+    prefs.begin("forth",true);
+    String blob="";
+    int n=prefs.getInt("chunks",0);
+    if(n==0) blob=prefs.getString("dict","");
+    else for(int i=0;i<n;i++){char k[8];snprintf(k,8,"d%d",i);blob+=prefs.getString(k,"");}
+    prefs.end();
+    if(!blob.length()){Serial.println("Dictionary empty");return;}
+    char m[48]; snprintf(m,48,"Loading dict (%d bytes)",blob.length()); Serial.println(m);
+    dictCount=0; varCount=0;
+    int pos=0,bl=blob.length();
+    while(pos<bl&&dictCount<MAX_WORDS){
+        int semi=blob.indexOf(';',pos); if(semi<0)break;
+        String entry=blob.substring(pos,semi); pos=semi+1;
+        int p0=entry.indexOf('|'),p1=entry.indexOf('|',p0+1),p2=entry.indexOf('|',p1+1);
+        if(p0<0||p1<0||p2<0)continue;
+        Word& w=dict[dictCount];
+        strncpy(w.name,entry.substring(0,p0).c_str(),TOKEN_LEN-1);
+        w.type=entry[p0+1]; w.value=entry.substring(p1+1,p2).toFloat(); w.bodyLen=0;
+        if(w.type=='V'){vars[varCount]=w.value;w.value=varCount++;}
+        String bd=entry.substring(p2+1); int bp=0,bl2=bd.length();
+        while(bp<bl2&&w.bodyLen<MAX_BODY){
+            int cm=bd.indexOf(',',bp); if(cm<0)cm=bl2;
+            setTok(w.body[w.bodyLen++],bd.substring(bp,cm).c_str()); bp=cm+1;
+        }
+        dictCount++;
+    }
+    char dm[48]; snprintf(dm,48,"Loaded %d words",dictCount); Serial.println(dm);
+}
+
+
+// ── Interrupt service routines ────────────────────────────────
+void IRAM_ATTR isr0(){ intFlag[0]=true; }
+void IRAM_ATTR isr1(){ intFlag[1]=true; }
+void IRAM_ATTR isr2(){ intFlag[2]=true; }
+void IRAM_ATTR isr3(){ intFlag[3]=true; }
+void IRAM_ATTR isr4(){ intFlag[4]=true; }
+void IRAM_ATTR isr5(){ intFlag[5]=true; }
+void IRAM_ATTR isr6(){ intFlag[6]=true; }
+void IRAM_ATTR isr7(){ intFlag[7]=true; }
+
+void (*isrTable[MAX_INT_PINS])() = {isr0,isr1,isr2,isr3,isr4,isr5,isr6,isr7};
+
+int findIntSlot(int pin) {
+    for(int i=0;i<MAX_INT_PINS;i++) if(intPins[i]==pin) return i;
+    return -1;
+}
+
+// ── ICMP Ping ──────────────────────────────────────────────
+bool doPing(const char* host, int timeoutMs=500) {
+    ip_addr_t target;
+    if(!ipaddr_aton(host, &target)) return false;
+    pingDone=false; pingAlive=false;
+    esp_ping_config_t cfg=ESP_PING_DEFAULT_CONFIG();
+    cfg.target_addr=target; cfg.count=1; cfg.timeout_ms=timeoutMs;
+    esp_ping_callbacks_t cbs;
+    cbs.on_ping_success=[](esp_ping_handle_t,void*){pingAlive=true;pingDone=true;};
+    cbs.on_ping_timeout=[](esp_ping_handle_t,void*){pingDone=true;};
+    cbs.on_ping_end=nullptr; cbs.cb_args=nullptr;
+    esp_ping_handle_t ping;
+    if(esp_ping_new_session(&cfg,&cbs,&ping)!=ESP_OK) return false;
+    esp_ping_start(ping);
+    unsigned long t=millis();
+    while(!pingDone&&millis()-t<(unsigned long)(timeoutMs+200)) delay(5);
+    esp_ping_stop(ping); esp_ping_delete_session(ping);
+    return pingAlive;
+}
+
+// ── WiFi credential storage ──────────────────────────────────
+void wifiLoad(){
+    Preferences p; p.begin("wifi",true);
+    String s=p.getString("ssid",""), pw=p.getString("pass",""); p.end();
+    if(s.length()){strncpy(wSSID,s.c_str(),63);strncpy(wPASS,pw.c_str(),63);}
+    else{strncpy(wSSID,DEFAULT_SSID,63);strncpy(wPASS,DEFAULT_PASS,63);}
+}
+void wifiSave(){
+    Preferences p; p.begin("wifi",false);
+    p.putString("ssid",wSSID); p.putString("pass",wPASS); p.end();
+}
+
+// ── WiFi state machine ───────────────────────────────────────
+void wifiBegin(){
+    if(tCli){tCli->stop();delete tCli;tCli=nullptr;tBuf="";}
+    if(tSrv){tSrv->stop();delete tSrv;tSrv=nullptr;}
+    wActive=false;
+    WiFi.disconnect(false); delay(100);
+    WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(false);
+    WiFi.begin(wSSID,wPASS);
+    wState=WS_CONNECTING; wStart=millis();
+    char m[80]; snprintf(m,80,"WiFi connecting: %s",wSSID); Serial.println(m);
+}
+
+// ── UDP ──────────────────────────────────────────────────────
+void udpStart() {
+    if (udpActive) return;
+}
+
+void processLine(String& line);
+  // forward declaration
+void wifiPoll(){
+    switch(wState){
+        case WS_IDLE: break;
+        case WS_CONNECTING:
+            if(WiFi.status()==WL_CONNECTED){
+                tSrv=new WiFiServer(TELNET_PORT);
+                tSrv->begin(); tSrv->setNoDelay(true);
+                wActive=true; wState=WS_CONNECTED;
+                configTime(ntpTzOff*3600,0,"pool.ntp.org","time.nist.gov");
+                ntpLastSync=millis();
+
+                // ─── ADDED: Dynamic Auto-Naming ───
+                uint8_t mac[6];
+                WiFi.macAddress(mac);
+                // Sets name uniquely, e.g., "sak32-A2C4"
+                snprintf(sakName, sizeof(sakName), "sak32-%02X%02X", mac[4], mac[5]); 
+
+                // Start UDP listener
+                if(!udpActive && udp.listen(UDP_PORT)){
+                    udpActive=true;
+                    udp.onPacket([](AsyncUDPPacket pkt){
+                        char buf[128]; int l=min((int)pkt.length(),127);
+                        memcpy(buf,pkt.data(),l); buf[l]='\0';
+                        
+                        while(l>0&&(buf[l-1]=='\n'||buf[l-1]=='\r'||buf[l-1]==' '))buf[--l]='\0';
+                        if(!l) return;
+                        
+                        // Respond to WHO discovery
+                        if(!strcmp(buf,"WHO")){
+                            char resp[64];
+                            snprintf(resp,64,"SAK32 %s %s",sakName,WiFi.localIP().toString().c_str());
+                            udp.writeTo((const uint8_t*)resp, strlen(resp), pkt.remoteIP(), pkt.remotePort());
+                            return;
+                        }
+                        
+                        // ─── FIXED: Instead of dropping "SAK32 " packets, process them ───
+                        if(!strncmp(buf,"SAK32 ",6)) {
+                            // Only print responses that come from OTHER devices
+                            if(pkt.remoteIP() != WiFi.localIP()) {
+                                sendLn(buf + 6); // Prints "sak32-XXYY 192.168.0.X"
+                            }
+                            return;
+                        }
+                        
+                        // Queue for main loop execution
+                        if(!udpCmdReady){
+                            strncpy((char*)udpCmdBuf,buf,127);
+                            udpCmdReady=true;
+                        }
+                    });
+                }
+// ... Rest of your code continues unchanged
+
+
+                // Fire autorun once
+                { static bool arDone=false;
+                  if(!arDone){ arDone=true;
+                    Preferences p; p.begin("sak32",true);
+                    String ar=p.getString("autorun",""); p.end();
+                    if(ar.length()){ sendRaw("Autorun: "); sendLn(ar.c_str()); delay(200); processLine(ar); }
+                  }
+                }
+                char m[64]; snprintf(m,64,"WiFi OK  IP: %s",WiFi.localIP().toString().c_str());
+                sendLn(m); prompt();
+            } else if(millis()-wStart>WIFI_TIMEOUT){
+                wState=WS_FAILED; sendLn("WiFi FAIL — retry in 30s"); wStart=millis();
+            }
+            break;
+        case WS_CONNECTED:
+            if(millis()-ntpLastSync>3600000UL){configTime(ntpTzOff*3600,0,"pool.ntp.org","time.nist.gov");ntpLastSync=millis();}
+            if(WiFi.status()!=WL_CONNECTED){
+                sendLn("WiFi lost — reconnecting"); wifiBegin();
+            }
+            break;
+        case WS_FAILED:
+            if(millis()-wStart>30000UL) wifiBegin();
+            break;
+    }
+}
+
+// ── Telnet client handling ───────────────────────────────────
+void checkTelnet(){
+    if(!tSrv) return;
+    if(!tCli||!tCli->connected()){
+        if(tCli){tCli->stop();delete tCli;tCli=nullptr;tBuf="";}
+        WiFiClient inc=tSrv->available();
+        if(inc){
+            tCli=new WiFiClient(inc);
+            sendRaw(SAK32_VERSION " ready .\r\n");
+            char m[48]; snprintf(m,48,"IP: %s",WiFi.localIP().toString().c_str());
+            sendRaw(m); sendRaw("\r\n> ");
+        }
+    }
+}
+
+char normCh(char c){
+    if(c=='\r') return '\0';
+    if(c>=32&&c<127) return c;
+    if(c=='\n'||c=='\b'||c==127) return c;
+    return '\0';
+}
+
+// ── Forward declarations ─────────────────────────────────────
+void interpretToken(const char* t);
+void doHttpGet(const char* url);
+int  doHttpGetInt(const char* url);
+void doHttpPost(const char* url, const char* body);
+void doFileExec(const char* url);
+void doDataSend(const char* url, float val);
+
+// ── HTTP functions ───────────────────────────────────────────
+void doHttpGet(const char* url) {
+    if(WiFi.status()!=WL_CONNECTED){sendLn("ERR: WiFi not connected");return;}
+    String u(url); u.trim();
+    WiFiClient wc; HTTPClient http;
+    http.begin(wc,u); http.setTimeout(3000);
+    int code=http.GET();
+    if(code>0){
+        char h[24]; snprintf(h,24,"HTTP %d",code); sendLn(h);
+        String body=http.getString();
+        if(body.length()>512) body=body.substring(0,512)+"...(truncated)";
+        sendLn(body.c_str());
+        httpFailCount=0;
+    } else {
+        char e[80]; snprintf(e,80,"ERR: GET %d",code); sendLn(e);
+        if(++httpFailCount>=httpFailLimit&&httpFailLimit>0){sendLn("ERR: HTTP fail limit");delay(200);ESP.restart();}
+    }
+    http.end();
+}
+
+int doHttpGetInt(const char* url) {
+    if(WiFi.status()!=WL_CONNECTED) return -1;
+    String u(url); u.trim();
+    WiFiClient wc; HTTPClient http;
+    http.begin(wc,u); http.setTimeout(2000);
+    int code=http.GET();
+    if(code==200){
+        String body=http.getString(); http.end();
+        body.trim(); httpFailCount=0;
+        return body.toInt();
+    }
+    http.end();
+    if(++httpFailCount>=httpFailLimit&&httpFailLimit>0){sendLn("ERR: HTTP fail limit");delay(200);ESP.restart();}
+    return -1;
+}
+
+void doHttpPost(const char* url, const char* body) {
+    if(WiFi.status()!=WL_CONNECTED){sendLn("ERR: WiFi not connected");return;}
+    String u(url); u.trim(); String b(body); b.trim();
+    WiFiClient wc; HTTPClient http;
+    http.begin(wc,u); http.setTimeout(3000);
+    if(b.length()&&(b[0]=='{'||b[0]=='['))
+        http.addHeader("Content-Type","application/json");
+    else
+        http.addHeader("Content-Type","application/x-www-form-urlencoded");
+    int code=http.POST(b);
+    if(code>0){
+        char h[24]; snprintf(h,24,"HTTP %d",code); sendLn(h);
+        String resp=http.getString();
+        if(resp.length()>256) resp=resp.substring(0,256);
+        sendLn(resp.c_str());
+        httpFailCount=0;
+    } else {
+        char e[80]; snprintf(e,80,"ERR: POST %d",code); sendLn(e);
+        if(++httpFailCount>=httpFailLimit&&httpFailLimit>0){sendLn("ERR: HTTP fail limit");delay(200);ESP.restart();}
+    }
+    http.end();
+}
+
+void doFileExec(const char* url) {
+    if(WiFi.status()!=WL_CONNECTED){sendLn("ERR: WiFi not connected");return;}
+    String u(url); u.trim();
+    WiFiClient wc; HTTPClient http;
+    http.begin(wc,u); http.setTimeout(3000);
+    int code=http.GET();
+    if(code!=200){char e[48];snprintf(e,48,"ERR: file-exec HTTP %d",code);sendLn(e);http.end();return;}
+    String body=http.getString(); http.end();
+    body.replace("\r\n","\n"); body.replace("\r","\n");
+    pendingEmit=false; pendingHttpGet=false; pendingHttpGetInt=false;
+    pendingHttpPost=false; pendingHttpBody=false; pendingFileExec=false;
+    pendingDataSend=false; pendingDataRecv=false; emitBuf[0]='\0';
+    sendLn("Executing...");
+    int start=0,blen=body.length();
+    while(start<blen){
+        int end=body.indexOf('\n',start); if(end<0) end=blen;
+        String line=body.substring(start,end); line.trim();
+        if(line.length()>0&&line[0]!='\\'){ processLine(line); yield(); }
+        start=end+1;
+    }
+    sendLn("Done");
+}
+
+void doDataSend(const char* url, float val) {
+    if(WiFi.status()!=WL_CONNECTED){sendLn("ERR: WiFi not connected");return;}
+    String u(url); u.trim();
+    String key="data";
+    int ki=u.indexOf("?key="); if(ki<0) ki=u.indexOf("&key=");
+    if(ki>=0){int ke=u.indexOf('&',ki+5);key=(ke<0)?u.substring(ki+5):u.substring(ki+5,ke);u=u.substring(0,ki);}
+    String b="key="+key+"&value="+String((long)val);
+    WiFiClient wc; HTTPClient http;
+    http.begin(wc,u); http.setTimeout(2000);
+    http.addHeader("Content-Type","application/x-www-form-urlencoded");
+    int code=http.POST(b);
+    if(code>0){
+        char m[64]; snprintf(m,64,"SENT %s=%ld (HTTP %d)",key.c_str(),(long)val,code);
+        if(!quietMode)sendLn(m); httpFailCount=0;
+    } else {
+        sendLn("ERR: data-send failed");
+        if(++httpFailCount>=httpFailLimit&&httpFailLimit>0){sendLn("ERR: HTTP fail limit");delay(200);ESP.restart();}
+    }
+    http.end();
+}
+
+// ── Execute user word ────────────────────────────────────────
+void execWord(int idx){
+    Word& w=dict[idx];
+    if(w.type=='C'){push(w.value);return;}
+    if(w.type=='V'){push(w.value);return;}
+    int i=0;
+    while(i<w.bodyLen){
+        const char* tok=w.body[i];
+        if(tok[0]=='|'){
+            // Accumulate string segments
+            while(i<w.bodyLen&&w.body[i][0]=='|'){
+                const char* s=w.body[i]; int tl=strlen(s);
+                char seg[TOKEN_LEN]; strncpy(seg,s+1,TOKEN_LEN-2);
+                seg[tl>=2?tl-2:0]='\0';
+                if(pendingHttpGet||pendingHttpGetInt||pendingHttpPost||
+                   pendingHttpBody||pendingFileExec||pendingDataSend||pendingDataRecv){
+                    strncat(emitBuf,seg,EMIT_BUF-strlen(emitBuf)-1);
+                } else {
+                    sendRaw(seg);
+                }
+                i++;
+            }
+            continue;
+        }
+        if(!strcmp(tok,"_IF"))   {i++;int j=(int)atof(w.body[i]);if(pop()==0.0f)i=j;else i++;continue;}
+        if(!strcmp(tok,"_JUMP")) {i++;i=(int)atof(w.body[i]);continue;}
+        if(!strcmp(tok,"_BEGIN")){cfPush(i+1);i++;continue;}
+        if(!strcmp(tok,"_UNTIL")){int ls=cfPop();if(pop()==0.0f){cfPush(ls);i=ls;}else i++;continue;}
+        if(!strcmp(tok,"_DO"))   {float x=pop(),lim=pop();cfPush((int)x);cfPush((int)lim);cfPush(i+1);i++;continue;}
+        if(!strcmp(tok,"_LOOP")) {int st=cfPop(),lim=cfPop(),ix=cfPop()+1;if(ix<lim){cfPush(ix);cfPush(lim);cfPush(st);i=st;}else i++;continue;}
+        if(!strcmp(tok,"I"))     {if(cfSp>=3)push((float)cfs[cfSp-3]);i++;continue;}
+        if(!strcmp(tok,"J"))     {if(cfSp>=6)push((float)cfs[cfSp-6]);i++;continue;}
+        // HTTP end markers
+        if(!strcmp(tok,"_HTTPGET"))   {pendingHttpGet=true;    emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_HTTPGETINT")){pendingHttpGetInt=true; emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_HTTPPOST"))  {pendingHttpPost=true;   emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_FILEEXEC"))  {pendingFileExec=true;   emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_DATASEND"))  {pendingDataSend=true;dataSendVal=pop();emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_DATARECV"))  {pendingDataRecv=true;   emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_GETEND"))    {pendingHttpGet=false;    doHttpGet(emitBuf);      emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_GETINTEND")) {pendingHttpGetInt=false; int r=doHttpGetInt(emitBuf); if(r>=0)push((float)r); emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_POSTSEP"))   {httpUrl=String(emitBuf);pendingHttpPost=false;pendingHttpBody=true;emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_POSTEND"))   {pendingHttpBody=false;   doHttpPost(httpUrl.c_str(),emitBuf); emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_FEEND"))     {pendingFileExec=false;   doFileExec(emitBuf);     emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_DSENDEND"))  {pendingDataSend=false;   doDataSend(emitBuf,dataSendVal); emitBuf[0]='\0';i++;continue;}
+        if(!strcmp(tok,"_DRECVEND"))  {pendingDataRecv=false;   int r=doHttpGetInt(emitBuf); if(r>=0)push((float)r); emitBuf[0]='\0';i++;continue;}
+
+        if(!strcmp(tok,"cr"))    {sendRaw("\r\n");i++;continue;}
+        if(!strcmp(tok,"space")) {sendRaw(" ");i++;continue;}
+        float v; if(isNum(tok,v)){push(v);i++;continue;}
+        int wi=findWord(tok); if(wi>=0){execWord(wi);i++;continue;}
+        interpretToken(tok); i++;
+    }
+}
+
+// ── Interpret token ──────────────────────────────────────────
+void interpretToken(const char* t){
+    if(!t||!t[0]) return;
+    yield();
+
+    // Pending ."
+    if(pendingEmit){
+        if(t[0]=='"'&&!t[1]){
+            if(compiling){
+                int sl=strlen(emitBuf),sp2=0;
+                while(sp2<sl&&dict[dictCount].bodyLen<MAX_BODY){
+                    char q[TOKEN_LEN]; q[0]='|';
+                    int ch=(sl-sp2>TOKEN_LEN-3)?TOKEN_LEN-3:sl-sp2;
+                    strncpy(q+1,emitBuf+sp2,ch); q[ch+1]='|'; q[ch+2]='\0';
+                    setTok(dict[dictCount].body[dict[dictCount].bodyLen++],q); sp2+=ch;
+                }
+                // Write end marker for HTTP words
+                if(pendingHttpGet)    {setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_GETEND");    pendingHttpGet=false;}
+                else if(pendingHttpGetInt){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_GETINTEND");pendingHttpGetInt=false;}
+                else if(pendingHttpPost){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_POSTSEP"); pendingHttpPost=false;pendingHttpBody=true;pendingEmit=false;emitBuf[0]='\0';return;}
+                else if(pendingHttpBody){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_POSTEND"); pendingHttpBody=false;}
+                else if(pendingFileExec){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_FEEND");   pendingFileExec=false;}
+                else if(pendingDataSend){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_DSENDEND");pendingDataSend=false;}
+                else if(pendingDataRecv){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_DRECVEND");pendingDataRecv=false;}
+                okP();
+            } else {
+                // Interpret mode — execute HTTP action
+                if(pendingHttpGet)    {pendingHttpGet=false;    doHttpGet(emitBuf);}
+                else if(pendingHttpGetInt){pendingHttpGetInt=false; int r=doHttpGetInt(emitBuf); if(r>=0)push((float)r); else sendLn("ERR: http-get-int failed");}
+                else if(pendingHttpPost){httpUrl=String(emitBuf); pendingHttpPost=false; pendingHttpBody=true; pendingEmit=false; emitBuf[0]='\0'; return;}
+                else if(pendingHttpBody){pendingHttpBody=false;   doHttpPost(httpUrl.c_str(),emitBuf);}
+                else if(pendingFileExec){pendingFileExec=false;   doFileExec(emitBuf);}
+                else if(pendingDataSend){pendingDataSend=false;   doDataSend(emitBuf,dataSendVal);}
+                else if(pendingDataRecv){pendingDataRecv=false;   int r=doHttpGetInt(emitBuf); if(r>=0)push((float)r);}
+                else if(pendingUdpSend && udpTarget.length()==0){
+                    udpTarget=String(emitBuf); udpTarget.trim();
+                    pendingEmit=false; emitBuf[0]='\0'; return; // wait for second string
+                }
+                else if(pendingUdpSend){
+                    pendingUdpSend=false;
+                    String cmd=String(emitBuf); cmd.trim();
+                    IPAddress ip; ip.fromString(udpTarget);
+                    udp.writeTo((uint8_t*)cmd.c_str(),cmd.length(),ip,UDP_PORT);
+                    char m[96]; snprintf(m,96,"UDP->%s: %s",udpTarget.c_str(),cmd.c_str());
+                    sendLn(m); udpTarget="";
+                }
+                else if(pendingUdpBc){
+                    pendingUdpBc=false;
+                    String cmd=String(emitBuf); cmd.trim();
+                    IPAddress lip=WiFi.localIP();
+                    IPAddress bc(lip[0],lip[1],lip[2],255);
+                    udp.writeTo((uint8_t*)cmd.c_str(),cmd.length(),bc,UDP_PORT);
+                    char m[96]; snprintf(m,96,"UDP bc: %s",cmd.c_str());
+                    sendLn(m);
+                }
+                else if(pendingCmdPoll){
+                    pendingCmdPoll=false;
+                    String u=String(emitBuf); u.trim();
+                    WiFiClient wc; HTTPClient http;
+                    http.begin(wc,u); http.setTimeout(2000);
+                    int code=http.GET();
+                    if(code==200){
+                        String cmd=http.getString(); cmd.trim();
+                        if(cmd.length()>0&&cmd!="none"){
+                            if(!quietMode){sendRaw("CMD: ");sendLn(cmd.c_str());}
+                            processLine(cmd);
+                            // Clear command - POST to /cmd/done
+                            int qi=u.indexOf("?for=");
+                            if(qi>=0){
+                                String dev=u.substring(qi+5);
+                                String base=u.substring(0,u.indexOf("/cmd"));
+                                String done=base+"/cmd/done";
+                                WiFiClient wc2; HTTPClient h2;
+                                h2.begin(wc2,done); h2.setTimeout(2000);
+                                h2.addHeader("Content-Type","application/x-www-form-urlencoded");
+                                h2.POST("for="+dev); h2.end();
+                            }
+                        }
+                    }
+                    http.end();
+                }
+                else if(pendingUartPrint){ pendingUartPrint=false; if(uart2Active)uart2.print(emitBuf); }
+                else if(pendingCmdPoll){
+                    pendingCmdPoll=false;
+                    String u=String(emitBuf); u.trim();
+                    WiFiClient wc; HTTPClient http;
+                    http.begin(wc,u); http.setTimeout(2000);
+                    int code=http.GET();
+                    if(code==200){
+                        String cmd=http.getString(); cmd.trim();
+                        if(cmd.length()>0&&cmd!="none"){
+                            if(!quietMode){sendRaw("CMD: ");sendLn(cmd.c_str());}
+                            processLine(cmd);
+                            // Clear command - POST to /cmd/done
+                            int qi=u.indexOf("?for=");
+                            if(qi>=0){
+                                String dev=u.substring(qi+5);
+                                String base=u.substring(0,u.indexOf("/cmd"));
+                                String done=base+"/cmd/done";
+                                WiFiClient wc2; HTTPClient h2;
+                                h2.begin(wc2,done); h2.setTimeout(2000);
+                                h2.addHeader("Content-Type","application/x-www-form-urlencoded");
+                                h2.POST("for="+dev); h2.end();
+                            }
+                        }
+                    }
+                    http.end();
+                }
+                else if(pendingUartPrint){ pendingUartPrint=false; if(uart2Active)uart2.print(emitBuf); okP(); }
+                else if(pendingSakName){ pendingSakName=false; strncpy(sakName,emitBuf,31); char m[48]; snprintf(m,48,"Name set: %s",sakName); sendLn(m); }
+                else if(pendingUdpBc){ pendingUdpBc=false; IPAddress bc(WiFi.localIP()[0],WiFi.localIP()[1],WiFi.localIP()[2],255); udp.writeTo((const uint8_t*)emitBuf,strlen(emitBuf),bc,UDP_PORT); char m[96]; snprintf(m,96,"UDP bc: %s",emitBuf); sendLn(m); }
+                else if(pendingUdpSend && udpTarget.length()==0){ udpTarget=String(emitBuf); udpTarget.trim(); pendingEmit=false; emitBuf[0]='\0'; return; }
+                else if(pendingUdpSend){ pendingUdpSend=false; IPAddress ip; ip.fromString(udpTarget); udp.writeTo((const uint8_t*)emitBuf,strlen(emitBuf),ip,UDP_PORT); char m[96]; snprintf(m,96,"UDP->%s: %s",udpTarget.c_str(),emitBuf); sendLn(m); udpTarget=""; }
+                else if(pendingAutorun){ pendingAutorun=false; Preferences p; p.begin("sak32",false); p.putString("autorun",emitBuf); p.end(); char m[64]; snprintf(m,64,"Autorun set: %s",emitBuf); sendLn(m); }
+                else { sendRaw(emitBuf); }
+                okP();
+            }
+            pendingEmit=false; emitBuf[0]='\0';
+        } else {
+            if(emitBuf[0]) strncat(emitBuf," ",EMIT_BUF-strlen(emitBuf)-1);
+            strncat(emitBuf,t,EMIT_BUF-strlen(emitBuf)-1);
+        }
+        return;
+    }
+
+    // Pending wifi-ssid / wifi-pass strings
+    if(pendingWifiSsid){
+        pendingWifiSsid=false; strncpy(wSSID,t,63); wifiSave();
+        sendLn("SSID saved"); okP(); return;
+    }
+    if(pendingWifiPass){
+        pendingWifiPass=false; strncpy(wPASS,t,63); wifiSave();
+        sendLn("Pass saved"); okP(); return;
+    }
+
+    // Compile mode
+    if(compiling){
+        if(!strcmp(t,".\"")) {pendingEmit=true;emitBuf[0]='\0';return;
+}
+
+
+if(!strcmp(t,";")) {
+            compiling=false;
+            int existingIdx = -1;
+            for (int i = dictCount - 1; i >= 0; i--) {
+                if (!strcmp(dict[i].name, dict[dictCount].name)) {
+                    existingIdx = i;
+                    break;
+                }
+            }
+            if (existingIdx >= 0) {
+                dict[existingIdx] = dict[dictCount];
+                sendRaw(" (redefined) ");
+            } else {
+                dictCount++;
+            }
+            okP();
+            return;
+        }
+
+
+
+        if(!strcmp(t,"http-get"))    {pendingHttpGet=true;    setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_HTTPGET");    return;}
+        if(!strcmp(t,"http-get-int")){pendingHttpGetInt=true; setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_HTTPGETINT"); return;}
+        if(!strcmp(t,"http-post"))   {pendingHttpPost=true;   setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_HTTPPOST");   return;}
+        if(!strcmp(t,"file-exec"))   {pendingFileExec=true;   setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_FILEEXEC");   return;}
+        if(!strcmp(t,"data-send"))   {pendingDataSend=true;dataSendVal=pop();setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_DATASEND");return;}
+        if(!strcmp(t,"data-recv"))   {pendingDataRecv=true;   setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_DATARECV");   return;}
+        if(!strcmp(t,"if"))  {int p=dict[dictCount].bodyLen;setTok(dict[dictCount].body[p++],"_IF");setTok(dict[dictCount].body[p++],"0");cfPush(p-1);dict[dictCount].bodyLen=p;return;}
+        if(!strcmp(t,"else")){int fx=cfPop(),p=dict[dictCount].bodyLen;setTok(dict[dictCount].body[p++],"_JUMP");setTok(dict[dictCount].body[p++],"0");cfPush(p-1);dict[dictCount].bodyLen=p;char nb[8];snprintf(nb,8,"%d",p);setTok(dict[dictCount].body[fx],nb);return;}
+        if(!strcmp(t,"then")){int fx=cfPop();char nb[8];snprintf(nb,8,"%d",dict[dictCount].bodyLen);setTok(dict[dictCount].body[fx],nb);return;}
+        if(!strcmp(t,"begin")){cfPush(dict[dictCount].bodyLen);setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_BEGIN");return;}
+        if(!strcmp(t,"until")){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_UNTIL");cfPop();return;}
+        if(!strcmp(t,"do"))  {cfPush(dict[dictCount].bodyLen);setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_DO");return;}
+        if(!strcmp(t,"loop")){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"_LOOP");cfPop();return;}
+        if(!strcmp(t,"I"))   {setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"I");return;}
+        if(!strcmp(t,"J"))   {setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"J");return;}
+        if(!strcmp(t,"cr"))  {setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"cr");return;}
+        if(!strcmp(t,"space")){setTok(dict[dictCount].body[dict[dictCount].bodyLen++],"space");return;}
+        if(dict[dictCount].bodyLen<MAX_BODY) setTok(dict[dictCount].body[dict[dictCount].bodyLen++],t);
+        return;
+    }
+
+    // Interpret mode
+    if(!strcmp(t,".\"")) {pendingEmit=true;emitBuf[0]='\0';return;}
+
+    if(!strcmp(t,":"))   {pendingDef=true;return;}
+    if(pendingDef){
+        pendingDef=false;
+        // Don't increment dictCount yet — compile into dict[dictCount]
+        // dictCount only advances when ; is found
+        int ex=findWord(t);
+        if(ex>=0 && ex<dictCount-1){
+            // Redefine: move word to end of dict for clean overwrite
+            Word tmp=dict[ex];
+            memmove(&dict[ex],&dict[ex+1],(dictCount-1-ex)*sizeof(Word));
+            dict[dictCount-1]=tmp;
+            dictCount--;  // back up so ; will land correctly
+        }
+        strncpy(dict[dictCount].name,t,TOKEN_LEN-1);
+        dict[dictCount].name[TOKEN_LEN-1]='\0';
+        dict[dictCount].type='U'; dict[dictCount].value=0; dict[dictCount].bodyLen=0;
+        compiling=true; return;
+    }
+
+    if(!strcmp(t,"see")) {pendingSee=true;return;}
+    if(pendingSee){
+        pendingSee=false; int wi=findWord(t);
+        if(wi<0){char m[32];snprintf(m,32,"ERR: %s not found",t);sendLn(m);return;}
+        Word& w=dict[wi]; sendRaw("\r\n: "); sendRaw(w.name); sendRaw("  ");
+        for(int i=0;i<w.bodyLen;i++){sendRaw(w.body[i]);sendRaw(" ");}
+        sendRaw(";"); okP(); return;
+    }
+
+    if(!strcmp(t,"variable")){pendingVar=true;return;}
+    if(pendingVar){
+        pendingVar=false; int ex=findWord(t),slot=(ex>=0)?ex:dictCount++;
+        strncpy(dict[slot].name,t,TOKEN_LEN-1);
+        dict[slot].type='V'; dict[slot].value=(float)varCount;
+        vars[varCount++]=0.0f; okP(); return;
+    }
+
+    if(!strcmp(t,"constant")){pendingConst=true;constVal=pop();return;}
+    if(pendingConst){
+        pendingConst=false; int ex=findWord(t),slot=(ex>=0)?ex:dictCount++;
+        strncpy(dict[slot].name,t,TOKEN_LEN-1);
+        dict[slot].type='C'; dict[slot].value=constVal; okP(); return;
+    }
+
+    if(!strcmp(t,"forget")){pendingForget=true;return;}
+    if(pendingForget){pendingForget=false;int wi=findWord(t);if(wi>=0)dictCount=wi;okP();return;}
+
+    // Arithmetic
+    if(!strcmp(t,"+"))     {float b=pop(),a=pop();push(a+b);return;}
+    if(!strcmp(t,"-"))     {float b=pop(),a=pop();push(a-b);return;}
+    if(!strcmp(t,"*"))     {float b=pop(),a=pop();push(a*b);return;}
+    if(!strcmp(t,"/"))     {float b=pop(),a=pop();push(b?a/b:0);return;}
+    if(!strcmp(t,"mod"))   {int b=(int)pop(),a=(int)pop();push(b?a%b:0);return;}
+    if(!strcmp(t,"negate")){push(-pop());return;}
+    if(!strcmp(t,"abs"))   {push(fabsf(pop()));return;}
+    if(!strcmp(t,"sq"))    {float v=pop();push(v*v);return;}
+    if(!strcmp(t,"sqrt"))  {push(sqrtf(pop()));return;}
+    if(!strcmp(t,"min"))   {float b=pop(),a=pop();push(a<b?a:b);return;}
+    if(!strcmp(t,"max"))   {float b=pop(),a=pop();push(a>b?a:b);return;}
+    if(!strcmp(t,"sin"))   {push(sinf(pop()));return;}
+    if(!strcmp(t,"cos"))   {push(cosf(pop()));return;}
+    if(!strcmp(t,"tan"))   {push(tanf(pop()));return;}
+    if(!strcmp(t,"asin"))  {push(asinf(pop()));return;}
+    if(!strcmp(t,"acos"))  {push(acosf(pop()));return;}
+    if(!strcmp(t,"atan"))  {float b=pop(),a=pop();push(atan2f(a,b));return;}
+    if(!strcmp(t,"pi"))    {push(3.14159265f);return;}
+    if(!strcmp(t,"rad"))   {push(pop()*3.14159265f/180.0f);return;}
+    if(!strcmp(t,"deg"))   {push(pop()*180.0f/3.14159265f);return;}
+    if(!strcmp(t,"floor")) {push(floorf(pop()));return;}
+    if(!strcmp(t,"ceil"))  {push(ceilf(pop()));return;}
+    if(!strcmp(t,"round")) {push(roundf(pop()));return;}
+
+    // Comparison
+    if(!strcmp(t,"="))  {float b=pop(),a=pop();push(a==b?1:0);return;}
+    if(!strcmp(t,"<>")) {float b=pop(),a=pop();push(a!=b?1:0);return;}
+    if(!strcmp(t,"<"))  {float b=pop(),a=pop();push(a<b?1:0);return;}
+    if(!strcmp(t,">"))  {float b=pop(),a=pop();push(a>b?1:0);return;}
+    if(!strcmp(t,"<=")) {float b=pop(),a=pop();push(a<=b?1:0);return;}
+    if(!strcmp(t,">=")) {float b=pop(),a=pop();push(a>=b?1:0);return;}
+    if(!strcmp(t,"0=")) {push(pop()==0?1:0);okP();return;}
+    if(!strcmp(t,"0<")) {push(pop()<0?1:0);return;}
+    if(!strcmp(t,"0>")) {push(pop()>0?1:0);return;}
+    if(!strcmp(t,"and")){int b=(int)pop(),a=(int)pop();push(a&&b?1:0);return;}
+    if(!strcmp(t,"or")) {int b=(int)pop(),a=(int)pop();push(a||b?1:0);return;}
+    if(!strcmp(t,"not")){push(pop()==0?1:0);okP();return;}
+    if(!strcmp(t,"true")) {push(1);return;}
+    if(!strcmp(t,"false")){push(0);return;}
+
+    // Stack
+    if(!strcmp(t,"."))   {sendRaw("\r\n");pNum(pop());okP();return;}
+    if(!strcmp(t,".s"))  {char h[12];snprintf(h,12,"<%d>",sp);sendRaw(h);for(int i=0;i<sp;i++){sendRaw(" ");pNum(stk[i]);}okP();return;}
+    if(!strcmp(t,".f"))  {int p=(int)pop();float v=pop();char b[32];dtostrf(v,1,p,b);sendRaw(b);okP();return;}
+    if(!strcmp(t,".h"))  {char b[16];snprintf(b,16,"0x%lX",(long)pop());sendRaw(b);okP();return;}
+    if(!strcmp(t,".n"))  {pNum(pop());sendRaw("\t");return;}
+    if(!strcmp(t,".nc")) {char b[12];snprintf(b,12,"%-10s",fmtF(pop()).c_str());sendRaw(b);return;}
+    if(!strcmp(t,".nl")) {pNum(pop());sendRaw("\r\n");return;}
+    if(!strcmp(t,"cr"))  {sendRaw("\r\n");okP();return;}
+    if(!strcmp(t,"space")){sendRaw(" ");okP();return;}
+    if(!strcmp(t,"dup")) {if(sp>0)push(stk[sp-1]);return;}
+    if(!strcmp(t,"2dup")){if(sp>=2){push(stk[sp-2]);push(stk[sp-1]);}return;}
+    if(!strcmp(t,"drop")){pop();okP();return;}
+    if(!strcmp(t,"2drop")){pop();pop();okP();return;}
+    if(!strcmp(t,"swap")){if(sp>=2){float b=pop(),a=pop();push(b);push(a);}return;}
+    if(!strcmp(t,"over")){if(sp>=2)push(stk[sp-2]);return;}
+    if(!strcmp(t,"rot")) {if(sp>=3){float c=pop(),b=pop(),a=pop();push(b);push(c);push(a);}return;}
+    if(!strcmp(t,"nip")) {float a=pop();pop();push(a);return;}
+    if(!strcmp(t,"tuck")){float b=pop(),a=pop();push(b);push(a);push(b);return;}
+    if(!strcmp(t,"clear")){sp=0;okP();return;}
+    if(!strcmp(t,"depth")){push((float)sp);return;}
+
+    // Variables
+    if(!strcmp(t,"@"))  {int i=(int)pop();if(i>=0&&i<varCount)push(vars[i]);return;}
+    if(!strcmp(t,"!"))  {int i=(int)pop();float v=pop();if(i>=0&&i<varCount)vars[i]=v;okP();return;}
+    if(!strcmp(t,"+!")) {int i=(int)pop();if(i>=0&&i<varCount)vars[i]+=pop();okP();return;}
+
+    // Bases
+    if(!strcmp(t,"decimal")){forthBase=10;okP();return;}
+    if(!strcmp(t,"hex"))    {forthBase=16;okP();return;}
+    if(!strcmp(t,"binary")) {forthBase=2;okP();return;}
+    if(!strcmp(t,"octal"))  {forthBase=8;okP();return;}
+
+    // Time
+    if(!strcmp(t,"millis")){push((float)millis());return;}
+    if(!strcmp(t,"micros")){push((float)micros());return;}
+    if(!strcmp(t,"ms")){
+        unsigned long d=(unsigned long)pop(),s=millis();
+        while(millis()-s<d){yield();checkTelnet();}
+        okP();return;
+    }
+    if(!strcmp(t,"us")){delayMicroseconds((unsigned long)pop());okP();return;}
+
+    // GPIO
+    if(!strcmp(t,"pin-out"))  {
+        int pin=(int)pop(); pinMode(pin,OUTPUT);
+        for(int i=0;i<trackedPinCount;i++) if(trackedPins[i].pin==pin){trackedPins[i].mode=0;okP();return;}
+        if(trackedPinCount<MAX_TRACKED_PINS){trackedPins[trackedPinCount++]={pin,0};}
+        okP();return;
+    }
+    if(!strcmp(t,"pin-in"))   {
+        int pin=(int)pop(); pinMode(pin,INPUT);
+        for(int i=0;i<trackedPinCount;i++) if(trackedPins[i].pin==pin){trackedPins[i].mode=1;okP();return;}
+        if(trackedPinCount<MAX_TRACKED_PINS){trackedPins[trackedPinCount++]={pin,1};}
+        okP();return;
+    }
+    if(!strcmp(t,"pin-in-pu")){
+        int pin=(int)pop(); pinMode(pin,INPUT_PULLUP);
+        for(int i=0;i<trackedPinCount;i++) if(trackedPins[i].pin==pin){trackedPins[i].mode=2;okP();return;}
+        if(trackedPinCount<MAX_TRACKED_PINS){trackedPins[trackedPinCount++]={pin,2};}
+        okP();return;
+    }
+    if(!strcmp(t,"pin-high")) {digitalWrite((int)pop(),HIGH);okP();return;}
+    if(!strcmp(t,"pin-low"))  {digitalWrite((int)pop(),LOW);okP();return;}
+    if(!strcmp(t,"pin!"))     {int p=(int)pop();digitalWrite(p,pop()?HIGH:LOW);okP();return;}
+    if(!strcmp(t,"pin@"))     {push((float)digitalRead((int)pop()));return;}
+    if(!strcmp(t,"adc@"))     {push((float)analogRead((int)pop()));return;}
+    if(!strcmp(t,"adc-v"))    {push((float)analogRead((int)pop())*3.3f/4095.0f);return;}
+    if(!strcmp(t,"adc-safe")) {int v=analogRead((int)pop());push((v<=0||v>=4095)?-1.0f:(float)v);return;}
+    if(!strcmp(t,"adc-avg"))  {
+        int n=max(1,(int)pop()),pin=(int)pop();long sum=0;int cnt=0;
+        for(int i=0;i<n;i++){int v=analogRead(pin);if(v>0&&v<4095){sum+=v;cnt++;}delay(2);}
+        push(cnt?(float)sum/cnt:-1.0f);return;
+    }
+
+    // HTTP words
+    if(!strcmp(t,"http-get"))    {pendingHttpGet=true;return;}
+    if(!strcmp(t,"http-get-int")){pendingHttpGetInt=true;return;}
+    if(!strcmp(t,"http-post"))   {pendingHttpPost=true;return;}
+    if(!strcmp(t,"file-exec"))   {pendingFileExec=true;return;}
+    if(!strcmp(t,"data-send"))   {pendingDataSend=true;dataSendVal=pop();return;}
+    if(!strcmp(t,"data-recv"))   {pendingDataRecv=true;return;}
+    // ping ( a b c d -- f )  e.g. 192 168 0 1 ping
+    if(!strcmp(t,"ping")) {
+        int d=(int)pop(),c=(int)pop(),b=(int)pop(),a=(int)pop();
+        IPAddress ip(a,b,c,d);
+        WiFiClient wc2;
+        bool ok=wc2.connect(ip,80,500)||wc2.connect(ip,23,500)||wc2.connect(ip,22,500);
+        wc2.stop();
+        push(ok?1.0f:0.0f);
+        okP(); return;
+    }
+    if(!strcmp(t,"tcp-test"))    {
+        sendLn("Testing...");
+        WiFiClient wc; HTTPClient http;
+        http.begin(wc,"http://httpbin.org/get"); http.setTimeout(3000);
+        int code=http.GET();
+        if(code>0){char m[32];snprintf(m,32,"TCP: OK  HTTP %d",code);sendLn(m);}
+        else sendLn("TCP: FAIL");
+        http.end(); okP(); return;
+    }
+    if(!strcmp(t,"http-fails"))     {push((float)httpFailCount);return;}
+    if(!strcmp(t,"http-fail-limit")){httpFailLimit=(int)pop();okP();return;}
+
+    // WiFi words
+    if(!strcmp(t,"wifi-ip"))     {sendLn(WiFi.localIP().toString().c_str());okP();return;}
+    if(!strcmp(t,"wifi-rssi"))   {push((float)WiFi.RSSI());return;}
+    if(!strcmp(t,"wifi-status")) {sendLn(wActive?"Connected":"Disconnected");okP();return;}
+    if(!strcmp(t,"wifi-ssid"))   {sendLn("Enter SSID:"); pendingWifiSsid=true; return;}
+    if(!strcmp(t,"wifi-pass"))   {sendLn("Enter pass:"); pendingWifiPass=true; return;}
+    if(!strcmp(t,"wifi-reconnect")){wifiBegin();return;}
+    if(!strcmp(t,"wifi-forget")) {
+        Preferences p; p.begin("wifi",false); p.clear(); p.end();
+        sendLn("WiFi credentials cleared"); okP(); return;
+    }
+
+    // Dictionary
+    if(!strcmp(t,"save"))  {saveDict();okP();return;}
+    if(!strcmp(t,"load"))  {loadDict();okP();return;}
+
+if(!strcmp(t,"words")){
+        sendRaw("\r\nPrimitives\r\n-----------------------\r\n");
+        sendRaw(". + - * / dup drop swap over emit cr .\" : var val @ ! pinmode dwrite dread awrite aread del pinint ping pini pino pinw pinr wifi.st wifi.ap wifi.stat wifi.ip nvs.save nvs.format nvs.clear heap help ver\r\n");
+        
+        sendRaw("\r\nDictionary\r\n-----------------------\r\n");
+        if(dictCount == 0) {
+            sendRaw("(empty)\r\n");
+        } else {
+            for(int i=0;i<dictCount;i++){
+                sendRaw("  "); sendRaw(dict[i].name);
+            }
+            sendRaw("\r\n");
+        }
+        okP(); return;
+    }
+ 
+    if(!strcmp(t,"wipe"))  {
+        dictCount=0;varCount=0;
+        prefs.begin("forth",false);prefs.clear();prefs.end();
+        sendLn("Dictionary wiped");okP();return;
+    }
+
+    // System
+    if(!strcmp(t,"heap"))  {push((float)ESP.getFreeHeap());return;}
+    if(!strcmp(t,"reboot")){sendLn("Rebooting...");delay(500);ESP.restart();return;}
+    if(!strcmp(t,"reset")) {ESP.restart();return;}
+    if(!strcmp(t,"quiet")) {quietMode=true;return;}
+    if(!strcmp(t,"loud"))  {quietMode=false;okP();return;}
+    if(!strcmp(t,"yield")) {yield();checkTelnet();okP();return;}
+    if(!strcmp(t,"key?"))  {
+        checkTelnet(); yield();
+        bool av=Serial.available()>0;
+        if(!av&&tCli&&tCli->connected()) av=tCli->available()>0;
+        if(av){
+            while(Serial.available())Serial.read();
+            if(tCli&&tCli->connected())while(tCli->available())tCli->read();
+        }
+        push(av?1.0f:0.0f);return;
+    }
+
+    // scan
+    if(!strcmp(t,"scan"))  {
+        char m[96];
+        unsigned long heap=ESP.getFreeHeap();
+        unsigned long total=ESP.getHeapSize();
+        int heapPct=(int)(heap*100/total);
+        int dictBytes=0;
+        for(int i=0;i<dictCount;i++){
+            dictBytes+=strlen(dict[i].name)+6;
+            for(int j=0;j<dict[i].bodyLen;j++) dictBytes+=strlen(dict[i].body[j])+1;
+        }
+        // Header
+        snprintf(m,96,"\r\n=== %s ===",SAK32_VERSION); sendRaw(m);
+        snprintf(m,96,"\r\nDevice: %s   Autorun: ",sakName); sendRaw(m);
+        { Preferences p; p.begin("sak32",true);
+          String ar=p.getString("autorun","none"); p.end();
+          sendRaw(ar.c_str()); }
+        // WiFi
+        snprintf(m,96,"\r\n------------------------"); sendRaw(m);
+        snprintf(m,96,"\r\nWiFi: %s  RSSI: %d dBm",WiFi.localIP().toString().c_str(),(int)WiFi.RSSI()); sendRaw(m);
+        snprintf(m,96,"\r\nMAC:  %s",WiFi.macAddress().c_str()); sendRaw(m);
+        // Memory
+        snprintf(m,96,"\r\n------------------------"); sendRaw(m);
+        snprintf(m,96,"\r\nHeap:   %lu/%lu bytes (%d%% free)",heap,total,heapPct); sendRaw(m);
+        snprintf(m,96,"\r\nUptime: %lu s",millis()/1000); sendRaw(m);
+        snprintf(m,96,"\r\nReset:  %d",esp_reset_reason()); sendRaw(m);
+        // Dictionary
+        snprintf(m,96,"\r\n------------------------"); sendRaw(m);
+        snprintf(m,96,"\r\nWords: %d  Vars: %d  Dict: %d bytes",dictCount,varCount,dictBytes); sendRaw(m);
+        snprintf(m,96,"\r\nHTTP fails: %d  limit: %d",httpFailCount,httpFailLimit); sendRaw(m);
+        snprintf(m,96,"\r\nUDP: %s  port: %d",udpActive?"active":"inactive",UDP_PORT); sendRaw(m);
+        // GPIO pins configured
+        snprintf(m,96,"\r\n------------------------"); sendRaw(m);
+        sendRaw("\r\nGPIO configured:");
+        bool anyPin=false;
+        for(int i=0;i<trackedPinCount;i++){
+            int pin=trackedPins[i].pin;
+            int val=digitalRead(pin);
+            const char* mstr=(trackedPins[i].mode==0)?"OUT":(trackedPins[i].mode==1)?"IN ":"IPU";
+            snprintf(m,96,"\r\n  GPIO%2d %s = %d",pin,mstr,val); sendRaw(m);
+            anyPin=true;
+        }
+        if(!anyPin) sendRaw("\r\n  (none)");
+        // PWM channels
+        snprintf(m,96,"\r\n------------------------"); sendRaw(m);
+        sendRaw("\r\nPWM channels:");
+        bool anyPwm=false;
+        for(int ch=0;ch<PWM_CHANNELS;ch++){
+            if(pwmActive[ch]){
+                snprintf(m,96,"\r\n  ch%d -> GPIO%d",ch,pwmPins[ch]); sendRaw(m);
+                anyPwm=true;
+            }
+        }
+        if(!anyPwm) sendRaw("\r\n  (none)");
+        // Interrupts
+        snprintf(m,96,"\r\n------------------------"); sendRaw(m);
+        sendRaw("\r\nInterrupts:");
+        bool anyInt=false;
+        for(int i=0;i<MAX_INT_PINS;i++){
+            if(intPins[i]>=0){
+                snprintf(m,96,"\r\n  GPIO%d  flag=%d",intPins[i],(int)intFlag[i]); sendRaw(m);
+                anyInt=true;
+            }
+        }
+        if(!anyInt) sendRaw("\r\n  (none)");
+        snprintf(m,96,"\r\n========================"); sendRaw(m);
+        okP();return;
+    }
+
+    // UDP send ( -- ) ." ip " ." cmd "
+    // Two-stage: first ." sets IP, second ." sends command
+    // udp-send ." 192.168.0.203 " ." red-on "
+    if(!strcmp(t,"udp-send"))  { pendingUdpSend=true; udpTarget=""; return; }
+    if(!strcmp(t,"udp-bc"))    { pendingUdpBc=true; return; }
+    if(!strcmp(t,"udp-status")){ sendLn(udpActive?"UDP: active on port 4210":"UDP: inactive"); okP(); return; }
+
+
+// SAK32 network discovery
+    if(!strcmp(t,"sak-scan")) {
+        if(!wActive){sendLn("ERR: WiFi not connected");return;}
+        IPAddress base=WiFi.localIP();
+        // Table header
+        sendLn("\r\n--- SAK32 Network Scan ---");
+        sendLn("IP               Version");
+        sendLn("--------------------------");
+        // Show ourselves first
+        char self[64]; snprintf(self,64,"%-17s%s (this device)",
+            WiFi.localIP().toString().c_str(), SAK32_VERSION);
+        sendLn(self);
+        
+        // Broadcast discovery probe using the explicit global port macro
+        udp.broadcastTo("WHO", UDP_PORT);
+        
+        // Also send to each unicast (catches non-broadcast devices)
+        for(int i=1;i<255;i++){
+            IPAddress ip(base[0],base[1],base[2],i);
+            if(ip==WiFi.localIP())continue;
+            udp.writeTo((const uint8_t*)"WHO",3,ip,UDP_PORT);
+            if(i%32==0) yield();
+        }
+        sendLn("Probes sent — replies appear below for 3s:");
+        
+        // Let the background handler print incoming packets as they arrive
+        unsigned long t0=millis();
+        while(millis()-t0<3000){
+            yield();
+            checkTelnet();
+            delay(20);
+        }
+        sendLn("--------------------------");
+        okP(); return;
+    }
+
+
+
+
+    // UDP messaging
+    // udp-send ." ip " ." cmd "  — send command to specific SAK32
+    if(!strcmp(t,"udp-send"))   { pendingUdpSend=true; udpTarget=""; return; }
+    // udp-bc ." cmd "  — broadcast to all SAK32 on subnet
+    if(!strcmp(t,"udp-bc"))     { pendingUdpBc=true; return; }
+    // udp-status
+    if(!strcmp(t,"udp-status")) { sendLn(udpActive?"UDP: active on port 4210":"UDP: inactive"); okP(); return; }
+    // sak32-name ." name "  — set this device's identity
+    if(!strcmp(t,"sak32-name")) { pendingSakName=true; return; }
+
+    // Ping using TCP connect as proxy for reachability
+    // ( a b c d -- f )  e.g. 192 168 0 1 ping
+    if(!strcmp(t,"ping")) {
+        int d=(int)pop(),c=(int)pop(),b=(int)pop(),a=(int)pop();
+        IPAddress ip(a,b,c,d);
+        WiFiClient wc;
+        // Try port 80 then 23 — any open port means host is up
+        bool ok = wc.connect(ip,80,500) || wc.connect(ip,23,500) || wc.connect(ip,22,500);
+        wc.stop();
+        push(ok?1.0f:0.0f);
+        okP(); return;
+    }
+    if(!strcmp(t,"local-scan")) {
+        if(WiFi.status()!=WL_CONNECTED){sendLn("ERR: WiFi not connected");return;}
+        String lsb=WiFi.localIP().toString();
+        int dot=lsb.lastIndexOf('.');
+        String prefix=lsb.substring(0,dot+1);
+        char hdr[48]; snprintf(hdr,48,"Scanning %s1-254...",prefix.c_str());
+        sendLn(hdr);
+        int found=0;
+        for(int i=1;i<=254;i++){
+            String ip2=prefix+String(i);
+            if(doPing(ip2.c_str(),500)){
+                char m[32]; snprintf(m,32,"  %s",ip2.c_str());
+                sendLn(m); found++;
+            }
+            yield();
+        }
+        char buf[32]; snprintf(buf,32,"Found: %d hosts",found);
+        sendLn(buf); okP(); return;
+    }
+
+    // NTP
+    if(!strcmp(t,"ntp-tz"))    { ntpTzOff=(int)pop(); configTime(ntpTzOff*3600,0,"pool.ntp.org","time.nist.gov"); okP(); return; }
+    if(!strcmp(t,"ntp-sync"))  {
+        if(WiFi.status()!=WL_CONNECTED){sendLn("ERR: WiFi not connected");return;}
+        configTime(ntpTzOff*3600,0,"pool.ntp.org","time.nist.gov");
+        ntpLastSync=millis();
+        struct tm t2; int tries=0;
+        while(!getLocalTime(&t2,200)&&tries++<30){yield();delay(100);}
+        if(tries>=30){sendLn("ERR: NTP timeout");return;}
+        char buf[40]; snprintf(buf,40,"%02d:%02d:%02d  %02d/%02d/%02d",
+            t2.tm_hour,t2.tm_min,t2.tm_sec,t2.tm_mday,t2.tm_mon+1,t2.tm_year%100);
+        sendLn(buf); okP(); return;
+    }
+    if(!strcmp(t,"ntp-print")) {
+        struct tm t2; if(!getLocalTime(&t2,200)){sendLn("ERR: not synced");return;}
+        char buf[40]; snprintf(buf,40,"%02d:%02d:%02d  %02d/%02d/%02d",
+            t2.tm_hour,t2.tm_min,t2.tm_sec,t2.tm_mday,t2.tm_mon+1,t2.tm_year%100);
+        sendLn(buf); okP(); return;
+    }
+    if(!strcmp(t,"ntp-epoch")) {
+        time_t ep=time(nullptr);
+        if(ep<1700000000L){sendLn("ERR: not synced");return;}
+        push((float)(ep-1704067200L)); okP(); return;
+    }
+    if(!strcmp(t,"ntp-print-epoch")) {
+        time_t ep=time(nullptr);
+        char buf[24]; snprintf(buf,24,"%ld",(long)ep);
+        sendLn(buf); okP(); return;
+    }
+    if(!strcmp(t,"ntp-unix")) {
+        time_t ep=time(nullptr);
+        if(ep<1700000000L){sendLn("ERR: not synced");return;}
+        push((float)(ep%86400L));
+        push((float)(ep/86400L));
+        okP(); return;
+    }
+
+    // Autorun
+    if(!strcmp(t,"autorun")) {
+        // next ." string " sets autorun
+        // store in NVS namespace "sak32"
+        // handled via pendingEmit — use a flag
+        extern bool pendingAutorun;
+        pendingAutorun=true; return;
+    }
+    if(!strcmp(t,"autorun-clear")) {
+        Preferences p; p.begin("sak32",false); p.remove("autorun"); p.end();
+        sendLn("Autorun cleared"); okP(); return;
+    }
+    if(!strcmp(t,"autorun-show")) {
+        Preferences p; p.begin("sak32",true);
+        String ar=p.getString("autorun",""); p.end();
+        char m[64]; snprintf(m,64,"Autorun: %s",ar.length()?ar.c_str():"none");
+        sendLn(m); okP(); return;
+    }
+
+    // http-fail words
+    if(!strcmp(t,"http-fails"))     {push((float)httpFailCount);okP();return;}
+    if(!strcmp(t,"http-fail-limit")){httpFailLimit=(int)pop();okP();return;}
+
+    // ── Interrupts ───────────────────────────────────────────────
+    // int-attach ( pin mode -- )  1=RISING 2=FALLING 3=CHANGE
+    if(!strcmp(t,"int-attach")) {
+        int mode=(int)pop(), pin=(int)pop();
+        int slot=findIntSlot(pin);
+        if(slot<0){
+            if(intCount>=MAX_INT_PINS){sendLn("ERR: max interrupts reached");return;}
+            slot=intCount++;
+        }
+        intPins[slot]=pin; intFlag[slot]=false;
+        int imode=(mode==1)?RISING:(mode==2)?FALLING:CHANGE;
+        attachInterrupt(digitalPinToInterrupt(pin), isrTable[slot], imode);
+        okP(); return;
+    }
+    // int-detach ( pin -- )
+    if(!strcmp(t,"int-detach")) {
+        int pin=(int)pop();
+        int slot=findIntSlot(pin);
+        if(slot>=0){ detachInterrupt(digitalPinToInterrupt(pin)); intPins[slot]=-1; intFlag[slot]=false; }
+        okP(); return;
+    }
+    // int? ( pin -- f )  1 if interrupt fired since last check
+    if(!strcmp(t,"int?")) {
+        int pin=(int)pop();
+        int slot=findIntSlot(pin);
+        push((slot>=0 && intFlag[slot])?1.0f:0.0f);
+        okP(); return;
+    }
+    // int-clear ( pin -- )  clear interrupt flag
+    if(!strcmp(t,"int-clear")) {
+        int pin=(int)pop();
+        int slot=findIntSlot(pin);
+        if(slot>=0) intFlag[slot]=false;
+        okP(); return;
+    }
+    // int-count ( pin -- n )  not standard but useful - just use int? in a loop
+    // int-list  show all attached interrupts
+    if(!strcmp(t,"int-list")) {
+        bool any=false;
+        for(int i=0;i<MAX_INT_PINS;i++){
+            if(intPins[i]>=0){
+                char m[32]; snprintf(m,32,"  pin %d slot %d flag %d",intPins[i],i,(int)intFlag[i]);
+                sendLn(m); any=true;
+            }
+        }
+        if(!any) sendLn("  none");
+        okP(); return;
+    }
+
+    // ── PWM ──────────────────────────────────────────────────────
+    // pwm-setup ( pin ch freq -- )
+    if(!strcmp(t,"pwm-setup")) {
+        int freq=(int)pop(),ch=(int)pop(),pin=(int)pop();
+        if(ch<0||ch>=PWM_CHANNELS){sendLn("ERR: ch 0-7");return;}
+        if(pwmActive[ch]) ledcDetach(pwmPins[ch]);
+        pinMode(pin,OUTPUT); digitalWrite(pin,LOW); delay(5);
+        ledcAttach(pin,freq,10);
+        pwmPins[ch]=pin; pwmActive[ch]=true;
+        okP(); return;
+    }
+    // pwm-duty ( duty ch -- )  0-1023
+    if(!strcmp(t,"pwm-duty")) {
+        int ch=(int)pop(),duty=(int)pop();
+        if(ch<0||ch>=PWM_CHANNELS||!pwmActive[ch]){sendLn("ERR: ch not setup");return;}
+        ledcWrite(pwmPins[ch],duty);
+        okP(); return;
+    }
+    // pwm-off ( ch -- )
+    if(!strcmp(t,"pwm-off")) {
+        int ch=(int)pop();
+        if(ch>=0&&ch<PWM_CHANNELS&&pwmActive[ch]){
+            ledcDetach(pwmPins[ch]);
+            pwmActive[ch]=false;
+        }
+        okP(); return;
+    }
+    // servo ( deg pin -- )  0-180 degrees
+    if(!strcmp(t,"servo")) {
+        int pin=(int)pop(),deg=(int)pop();
+        deg=max(0,min(180,deg));
+        // Use ledc for servo: 50Hz, 16-bit, 1000-2000us pulse
+        ledcAttach(pin,50,16);
+        int duty=map(deg,0,180,1638,8192);  // 1ms-2ms at 50Hz 16-bit
+        ledcWrite(pin,duty);
+        okP(); return;
+    }
+
+    // ── I2C ───────────────────────────────────────────────────────
+    // i2c-init  SDA=21 SCL=22
+    if(!strcmp(t,"i2c-init")) {
+        Wire.begin(21,22);
+        i2cActive=true;
+        sendLn("I2C OK SDA=21 SCL=22");
+        okP(); return;
+    }
+    // i2c-scan  scan for devices
+    if(!strcmp(t,"i2c-scan")) {
+        if(!i2cActive){Wire.begin(21,22);i2cActive=true;}
+        sendLn("I2C scan:");
+        int found=0;
+        for(int addr=1;addr<127;addr++){
+            Wire.beginTransmission(addr);
+            if(Wire.endTransmission()==0){
+                char m[24]; snprintf(m,24,"  0x%02X",addr);
+                sendLn(m); found++;
+            }
+            yield();
+        }
+        if(!found) sendLn("  None found");
+        okP(); return;
+    }
+    // i2c-write ( val addr -- f )  write byte to device
+    if(!strcmp(t,"i2c-write")) {
+        int addr=(int)pop(),val=(int)pop();
+        Wire.beginTransmission(addr);
+        Wire.write(val);
+        push(Wire.endTransmission()==0?1:0);
+        okP(); return;
+    }
+    // i2c-read ( addr -- b )  read one byte
+    if(!strcmp(t,"i2c-read")) {
+        int addr=(int)pop();
+        Wire.requestFrom(addr,1);
+        push(Wire.available()?Wire.read():-1);
+        okP(); return;
+    }
+    // i2c-write2 ( val reg addr -- f )  write register
+    if(!strcmp(t,"i2c-write2")) {
+        int addr=(int)pop(),reg=(int)pop(),val=(int)pop();
+        Wire.beginTransmission(addr);
+        Wire.write(reg); Wire.write(val);
+        push(Wire.endTransmission()==0?1:0);
+        okP(); return;
+    }
+    // i2c-read2 ( reg addr -- b )  read register
+    if(!strcmp(t,"i2c-read2")) {
+        int addr=(int)pop(),reg=(int)pop();
+        Wire.beginTransmission(addr);
+        Wire.write(reg); Wire.endTransmission(false);
+        Wire.requestFrom(addr,1);
+        push(Wire.available()?Wire.read():-1);
+        okP(); return;
+    }
+
+    // ── UART2 (RX=GPIO16 TX=GPIO17) ───────────────────────────────
+    // uart-init ( baud -- )
+    if(!strcmp(t,"uart-init")) {
+        int baud=(int)pop();
+        uart2.begin(baud,SERIAL_8N1,16,17);
+        uart2Active=true;
+        char m[32]; snprintf(m,32,"UART2 %d baud RX=16 TX=17",baud);
+        sendLn(m); okP(); return;
+    }
+    // uart-avail ( -- n )  bytes waiting
+    if(!strcmp(t,"uart-avail")) {
+        push(uart2Active?(float)uart2.available():0);
+        okP(); return;
+    }
+    // uart-read ( -- b )  read one byte (-1 if none)
+    if(!strcmp(t,"uart-read")) {
+        push(uart2Active&&uart2.available()?(float)uart2.read():-1);
+        okP(); return;
+    }
+    // uart-write ( b -- )  send one byte
+    if(!strcmp(t,"uart-write")) {
+        if(uart2Active) uart2.write((uint8_t)pop());
+        okP(); return;
+    }
+    // uart-print ." string "  send string via UART2
+    if(!strcmp(t,"uart-print")) { pendingUartPrint=true; return; }
+    // uart-readline  read line, print it, push 1 if line received
+    if(!strcmp(t,"uart-readline")) {
+        if(!uart2Active){push(0);okP();return;}
+        static String ubuf="";
+        while(uart2.available()){
+            char c=uart2.read();
+            if(c=='\n'||c=='\r'){
+                if(ubuf.length()>0){
+                    sendLn(ubuf.c_str()); ubuf=""; push(1); okP(); return;
+                }
+            } else ubuf+=c;
+        }
+        push(0); okP(); return;
+    }
+
+    // ── Interrupts ───────────────────────────────────────────────
+    // int-attach ( pin mode -- )  1=RISING 2=FALLING 3=CHANGE
+    if(!strcmp(t,"int-attach")) {
+        int mode=(int)pop(), pin=(int)pop();
+        int slot=findIntSlot(pin);
+        if(slot<0){
+            if(intCount>=MAX_INT_PINS){sendLn("ERR: max interrupts reached");return;}
+            slot=intCount++;
+        }
+        intPins[slot]=pin; intFlag[slot]=false;
+        int imode=(mode==1)?RISING:(mode==2)?FALLING:CHANGE;
+        attachInterrupt(digitalPinToInterrupt(pin), isrTable[slot], imode);
+        okP(); return;
+    }
+    // int-detach ( pin -- )
+    if(!strcmp(t,"int-detach")) {
+        int pin=(int)pop();
+        int slot=findIntSlot(pin);
+        if(slot>=0){ detachInterrupt(digitalPinToInterrupt(pin)); intPins[slot]=-1; intFlag[slot]=false; }
+        okP(); return;
+    }
+    // int? ( pin -- f )  1 if interrupt fired since last check
+    if(!strcmp(t,"int?")) {
+        int pin=(int)pop();
+        int slot=findIntSlot(pin);
+        push((slot>=0 && intFlag[slot])?1.0f:0.0f);
+        okP(); return;
+    }
+    // int-clear ( pin -- )  clear interrupt flag
+    if(!strcmp(t,"int-clear")) {
+        int pin=(int)pop();
+        int slot=findIntSlot(pin);
+        if(slot>=0) intFlag[slot]=false;
+        okP(); return;
+    }
+    // int-count ( pin -- n )  not standard but useful - just use int? in a loop
+    // int-list  show all attached interrupts
+    if(!strcmp(t,"int-list")) {
+        bool any=false;
+        for(int i=0;i<MAX_INT_PINS;i++){
+            if(intPins[i]>=0){
+                char m[32]; snprintf(m,32,"  pin %d slot %d flag %d",intPins[i],i,(int)intFlag[i]);
+                sendLn(m); any=true;
+            }
+        }
+        if(!any) sendLn("  none");
+        okP(); return;
+    }
+
+    // ── PWM ──────────────────────────────────────────────────────
+    // pwm-setup ( pin ch freq -- )
+    if(!strcmp(t,"pwm-setup")) {
+        int freq=(int)pop(),ch=(int)pop(),pin=(int)pop();
+        if(ch<0||ch>=PWM_CHANNELS){sendLn("ERR: ch 0-7");return;}
+        if(pwmActive[ch]) ledcDetach(pwmPins[ch]);
+        ledcAttach(pin,freq,10);  // 10-bit resolution
+        pwmPins[ch]=pin; pwmActive[ch]=true;
+        okP(); return;
+    }
+    // pwm-duty ( duty ch -- )  duty 0-1023
+    if(!strcmp(t,"pwm-duty")) {
+        int ch=(int)pop(),duty=(int)pop();
+        if(ch<0||ch>=PWM_CHANNELS||!pwmActive[ch]){sendLn("ERR: ch not setup");return;}
+        ledcWrite(pwmPins[ch],duty);
+        okP(); return;
+    }
+    // pwm-off ( ch -- )
+    if(!strcmp(t,"pwm-off")) {
+        int ch=(int)pop();
+        if(ch>=0&&ch<PWM_CHANNELS&&pwmActive[ch]){
+            ledcDetach(pwmPins[ch]); pwmActive[ch]=false;
+        }
+        okP(); return;
+    }
+    // servo ( degrees pin -- )  uses PWM
+    if(!strcmp(t,"servo")) {
+        int pin=(int)pop(),deg=(int)pop();
+        deg=max(0,min(180,deg));
+        // 50Hz, pulse 500-2500us in 20ms period
+        ledcAttach(pin,50,16);
+        uint32_t duty=map(deg,0,180,1638,8192);  // 16-bit at 50Hz
+        ledcWrite(pin,duty);
+        okP(); return;
+    }
+
+    // ── I2C ──────────────────────────────────────────────────────
+    // i2c-init ( -- )  SDA=21 SCL=22
+    if(!strcmp(t,"i2c-init")) {
+        Wire.begin(21,22); okP(); return;
+    }
+    // i2c-scan  print all found addresses
+    if(!strcmp(t,"i2c-scan")) {
+        sendLn("I2C scan:");
+        int found=0;
+        for(int addr=1;addr<127;addr++){
+            Wire.beginTransmission(addr);
+            if(Wire.endTransmission()==0){
+                char m[24]; snprintf(m,24,"  0x%02X (%d)",addr,addr);
+                sendLn(m); found++;
+            }
+        }
+        if(!found) sendLn("  None found");
+        okP(); return;
+    }
+    // i2c-write ( val addr -- f )  write single byte
+    if(!strcmp(t,"i2c-write")) {
+        int addr=(int)pop(),val=(int)pop();
+        Wire.beginTransmission(addr);
+        Wire.write(val);
+        push(Wire.endTransmission()==0?1:0);
+        okP(); return;
+    }
+    // i2c-read ( addr -- byte )
+    if(!strcmp(t,"i2c-read")) {
+        int addr=(int)pop();
+        Wire.requestFrom(addr,1);
+        push(Wire.available()?Wire.read():-1);
+        okP(); return;
+    }
+    // i2c-write2 ( reg val addr -- f )  write register
+    if(!strcmp(t,"i2c-write2")) {
+        int addr=(int)pop(),val=(int)pop(),reg=(int)pop();
+        Wire.beginTransmission(addr);
+        Wire.write(reg); Wire.write(val);
+        push(Wire.endTransmission()==0?1:0);
+        okP(); return;
+    }
+    // i2c-read2 ( reg addr -- byte )  read register
+    if(!strcmp(t,"i2c-read2")) {
+        int addr=(int)pop(),reg=(int)pop();
+        Wire.beginTransmission(addr);
+        Wire.write(reg); Wire.endTransmission(false);
+        Wire.requestFrom(addr,1);
+        push(Wire.available()?Wire.read():-1);
+        okP(); return;
+    }
+
+    // ── UART2 (RX=GPIO16 TX=GPIO17) ──────────────────────────────
+    // uart-init ( baud -- )
+    if(!strcmp(t,"uart-init")) {
+        int baud=(int)pop();
+        uart2.begin(baud,SERIAL_8N1,16,17);
+        uart2Active=true; okP(); return;
+    }
+    // uart-print ." text "  sends string via UART2
+    if(!strcmp(t,"uart-print")) { pendingUartPrint=true; return; }
+    // uart-avail ( -- n )  bytes waiting
+    if(!strcmp(t,"uart-avail")) {
+        push(uart2Active?(float)uart2.available():0);
+        okP(); return;
+    }
+    // uart-read ( -- byte )  read one byte (-1 if none)
+    if(!strcmp(t,"uart-read")) {
+        push(uart2Active&&uart2.available()?(float)uart2.read():-1);
+        okP(); return;
+    }
+    // uart-readline  read until newline, print it
+    if(!strcmp(t,"uart-readline")) {
+        if(!uart2Active){sendLn("ERR: uart not init");return;}
+        unsigned long t0=millis(); String line="";
+        while(millis()-t0<500){
+            if(uart2.available()){
+                char c=uart2.read();
+                if(c=='\n'){sendLn(line.c_str());okP();return;}
+                if(c!='\r') line+=c;
+            }
+            yield();
+        }
+        sendLn("ERR: uart timeout"); return;
+    }
+
+    // ── Timer ────────────────────────────────────────────────────
+    // timer-set ( ms -- )  start countdown
+    if(!strcmp(t,"timer-set"))    { tmrMs=(unsigned long)pop(); tmrStart=millis(); tmrActive=true; okP(); return; }
+    // timer? ( -- f )  1 if expired
+    if(!strcmp(t,"timer?"))       { push(tmrActive&&(millis()-tmrStart>=tmrMs)?1.0f:0.0f); okP(); return; }
+    // timer-cancel
+    if(!strcmp(t,"timer-cancel")) { tmrActive=false; okP(); return; }
+
+    // ── Map / dead-band ───────────────────────────────────────────
+    // map ( val il ih ol oh -- n )  scale value between ranges
+    if(!strcmp(t,"map")) {
+        float oh=pop(),ol=pop(),ih=pop(),il=pop(),val=pop();
+        push(ih!=il ? ol+(val-il)*(oh-ol)/(ih-il) : ol);
+        okP(); return;
+    }
+    // dead ( val target band -- f )  1 if within dead band
+    if(!strcmp(t,"dead")) {
+        float band=pop(),target=pop(),val=pop();
+        push(fabsf(val-target)<=band*0.5f?1.0f:0.0f);
+        okP(); return;
+    }
+
+    // ── Data log ─────────────────────────────────────────────────
+    // log-add ( n -- )  add to circular buffer
+    if(!strcmp(t,"log-add"))   { logBuf[logHead]=pop(); logHead=(logHead+1)%LOG_SIZE; if(logFill<LOG_SIZE)logFill++; okP(); return; }
+    if(!strcmp(t,"log-clear")) { logHead=0;logFill=0; okP(); return; }
+    if(!strcmp(t,"log-count")) { push((float)logFill); okP(); return; }
+    if(!strcmp(t,"log-avg"))   {
+        if(!logFill){push(0);okP();return;}
+        float s=0; for(int i=0;i<logFill;i++)s+=logBuf[i];
+        push(s/logFill); okP(); return;
+    }
+    if(!strcmp(t,"log-min"))   {
+        if(!logFill){push(0);okP();return;}
+        float m=logBuf[0]; for(int i=1;i<logFill;i++)if(logBuf[i]<m)m=logBuf[i];
+        push(m); okP(); return;
+    }
+    if(!strcmp(t,"log-max"))   {
+        if(!logFill){push(0);okP();return;}
+        float m=logBuf[0]; for(int i=1;i<logFill;i++)if(logBuf[i]>m)m=logBuf[i];
+        push(m); okP(); return;
+    }
+    if(!strcmp(t,"log-print")) {
+        for(int i=0;i<logFill;i++){
+            char b[16]; snprintf(b,16,"%s ",fmtF(logBuf[i]).c_str());
+            sendRaw(b);
+        }
+        okP(); return;
+    }
+
+    // ── PID controller ────────────────────────────────────────────
+    // pid-init ( kp ki kd -- )
+    if(!strcmp(t,"pid-init"))  { pidKd=pop();pidKi=pop();pidKp=pop(); pidI=0;pidPrev=0; okP(); return; }
+    // pid-calc ( setpoint pv -- output )  output -1023..1023
+    if(!strcmp(t,"pid-calc"))  {
+        float pv=pop(),sp=pop();
+        float err=sp-pv;
+        pidI+=err;
+        float d=err-pidPrev; pidPrev=err;
+        float out=pidKp*err+pidKi*pidI+pidKd*d;
+        out=max(-1023.0f,min(1023.0f,out));
+        push(out); okP(); return;
+    }
+    if(!strcmp(t,"pid-reset")) { pidI=0;pidPrev=0; okP(); return; }
+
+    // ── cmd-poll ." url?for=name " ────────────────────────────────
+    // Fetch pending command from store and execute it
+    if(!strcmp(t,"cmd-poll"))  { pendingCmdPoll=true; return; }
+
+    // ── ntp-get ( -- ss mm hh dd mo yy ) ─────────────────────────
+    if(!strcmp(t,"ntp-get")) {
+        struct tm t2; if(!getLocalTime(&t2,200)){sendLn("ERR: not synced");return;}
+        push((float)t2.tm_sec);  push((float)t2.tm_min);
+        push((float)t2.tm_hour); push((float)t2.tm_mday);
+        push((float)(t2.tm_mon+1)); push((float)(t2.tm_year%100));
+        okP(); return;
+    }
+
+    // ── Base output ───────────────────────────────────────────────
+    if(!strcmp(t,".b")) { long v=(long)pop(); if(!v){sendRaw("0b0");okP();return;} char r[36];int i=0;long tmp=v; while(tmp){r[i++]='0'+(tmp&1);tmp>>=1;} sendRaw("0b"); for(int j=i-1;j>=0;j--){char c[2]={r[j],0};sendRaw(c);} okP(); return; }
+    if(!strcmp(t,".o")) { char b[16]; snprintf(b,16,"0o%lo",(long)pop()); sendRaw(b); okP(); return; }
+
+    // ── scan improvements ─────────────────────────────────────────
+    if(!strcmp(t,"uptime")) { push((float)(millis()/1000)); okP(); return; }
+
+    // User word lookup
+    int wi=findWord(t); if(wi>=0){execWord(wi);okP();return;}
+
+    // Number
+    float v; if(isNum(t,v)){push(v);return;}
+
+    // Unknown
+    char err[TOKEN_LEN+8]; snprintf(err,sizeof(err),"ERR: %s",t); sendLn(err);
+}
+
+// ── Process line ─────────────────────────────────────────────
+void processLine(String& line){
+    int s=0,len=line.length();
+    while(s<len){
+        while(s<len&&line[s]==' ')s++;
+        if(s>=len)break;
+        int e=s; while(e<len&&line[e]!=' ')e++;
+        String tok=line.substring(s,e);
+        interpretToken(tok.c_str());
+        s=e;
+    }
+    line="";
+}
+
+// ── Input handling ───────────────────────────────────────────
+void handleChar(char c, String& buf, bool echo){
+    if(c=='\n'){
+        if(buf.length()>0){sendRaw("\r\n");processLine(buf);prompt();}
+        return;
+    }
+    if(c=='\b'||c==127){
+        if(buf.length()>0){
+            buf.remove(buf.length()-1);
+            if(echo) Serial.print("\b \b");
+            else if(tCli&&tCli->connected()) tCli->print("\b \b");
+        }
+        return;
+    }
+    if(echo) Serial.write(c);
+    else if(tCli&&tCli->connected()) tCli->write(c);
+    buf+=c;
+}
+
+// ── Setup & Loop ─────────────────────────────────────────────
+void setup(){
+    Serial.begin(115200);
+    delay(200);
+    Serial.printf("\r\n\r\n%s  (heap: %lu)\r\n",
+        SAK32_VERSION,(unsigned long)ESP.getFreeHeap());
+    for(int i=0;i<PWM_CHANNELS;i++){pwmPins[i]=-1;pwmActive[i]=false;}
+    // Init pin and interrupt tracking
+    trackedPinCount=0;
+    for(int i=0;i<MAX_INT_PINS;i++) intPins[i]=-1;
+    // Init PWM tracking
+    for(int i=0;i<PWM_CHANNELS;i++){pwmPins[i]=-1;pwmActive[i]=false;}
+    wifiLoad();
+    loadDict();
+    wifiBegin();
+}
+
+void loop(){
+    yield();
+    wifiPoll();
+    checkTelnet();
+    // Execute any incoming UDP command
+    if(udpCmdReady){
+        udpCmdReady=false;
+        char tmp[128]; strncpy(tmp,udpCmdBuf,127);
+        char logm[140]; snprintf(logm,sizeof(logm),"UDP: %s",tmp);
+        sendLn(logm);
+        String line=String(tmp);
+        processLine(line);
+    }
+
+    if(tCli&&tCli->connected()&&tCli->available()){
+        char c=normCh(tCli->read());
+        if(c) handleChar(c,tBuf,false);
+    }
+    if(Serial.available()){
+        char c=normCh(Serial.read());
+        if(c) handleChar(c,sBuf,true);
+    }
+    yield();
+}
